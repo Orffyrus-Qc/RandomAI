@@ -19,6 +19,7 @@ The plugin now has a current-Rust compatibility foundation. The next work should
 - Completed in 1.9.1: multiplier and time-to-kill histograms, periodic persistence, summaries, confirmed-reset tooling, and schema migration for incompatible lifecycle measurements.
 - Completed in 1.10.0: exact speed-by-health roll attribution, player-combat-only sample counts, matrix inspection, readiness targets, and privacy-preserving telemetry schema 3 migration.
 - Completed in 1.10.1: deterministic aggregate and roll-cell CSV exports plus a reproducible staging collection protocol.
+- Completed in 1.10.2: an offline validator/analyzer with uncertainty intervals, migration-aware matrix coverage, readiness gating, deterministic regression tests, and unambiguous outcome labels.
 - Enable telemetry on a staging server and collect at least 200 player-combat encounters per common NPC family and 50 per rare/boss family. Use `/npc.telemetry readiness 200` for common families and `/npc.telemetry readiness <prefab> 50` for rare families.
 - Define target difficulty bands for wildlife, ordinary scientists, heavy scientists, and aquatic threats.
 - Recenter the legacy ranges using median time-to-kill, escape rate, and damage received; review the aggressive wolf/panther/tiger speed caps first.

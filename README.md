@@ -70,6 +70,19 @@ Compatibility aliases keep older configurations useful: `wolf2` uses `wolf`, `si
 4. Run `/npc.telemetry export` before analysis or server maintenance. The command writes `RandomAI_Telemetry_Summary.csv` and `RandomAI_Telemetry_Matrix.csv` in `oxide/data` using invariant numeric formatting and stable row ordering.
 5. Compare death/escape rate, death-only time-to-kill, and damage across populated roll cells before changing any range. Keep telemetry JSON and both CSV exports together so the analysis is reproducible.
 
+## Offline analysis
+
+After exporting telemetry, generate a validation and readiness report with PowerShell 7:
+
+```powershell
+pwsh ./tools/Analyze-RandomAITelemetry.ps1 `
+  -DataDirectory ./server/oxide/data `
+  -RarePrefab @("scientistnpc_heavy", "simpleshark") `
+  -OutputPath ./TUNING-REPORT.md
+```
+
+The analyzer validates required columns, non-negative values, lifecycle totals, player-combat subsets, duplicate roll cells, and summary-to-matrix coverage. It calculates Wilson 95% confidence intervals, distinguishes common and rare sample targets, reports partial completed-encounter attribution after schema migration, and lists only roll cells that meet `-MinimumCellSamples` (default 10). Player-combat counts must reconcile exactly because they were introduced with roll cells. `READY FOR REVIEW` means the sample target was reached; it is deliberately not an automatic range-change recommendation.
+
 ## Notes
 
 - Multipliers are rolled once per NPC on spawn and are not re-rolled while the NPC is alive.

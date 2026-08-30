@@ -9,7 +9,7 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Random AI", "Orffyrus", "1.10.1")]
+    [Info("Random AI", "Orffyrus", "1.10.2")]
     [Description("Applies configurable speed and health variation to supported Rust scientist and animal NPCs, including current Gen2 AI controllers.")]
     public class RandomAI : RustPlugin
     {
@@ -214,7 +214,7 @@ namespace Oxide.Plugins
                 ["TelemetryMatrixLineV1"] = "speed {0}x / health {1}x: spawns {2}, encounters {3}, player-combat {4}, deaths {5} (P/N/E {6}/{7}/{8}), escaped {9}, admin/censored {10}/{11}, mean TTK {12:F1}s, damage in/out {13:F1}/{14:F1}",
                 ["TelemetryMatrixNoDataV1"] = "No speed x health performance cells are available for '{0}'.",
                 ["TelemetryReadinessHeaderV1"] = "RandomAI tuning readiness (target {0} player-combat encounters per prefab):",
-                ["TelemetryReadinessLineV1"] = "{0}: player-combat {1}/{2} ({3:F0}%), player deaths {4}, player escapes {5}, populated roll cells {6}.",
+                ["TelemetryReadinessLineV2"] = "{0}: player-combat {1}/{2} ({3:F0}%), NPC deaths with player involvement {4}, NPC escapes with player involvement {5}, populated roll cells {6}.",
                 ["TelemetryReadinessTargetV1"] = "Readiness target must be an integer from 1 to 100000.",
                 ["TelemetryExportedV1"] = "RandomAI telemetry exported to oxide/data/{0} and oxide/data/{1}.",
                 ["TelemetryExportFailedV1"] = "Could not export RandomAI telemetry: {0}",
@@ -1801,7 +1801,7 @@ namespace Oxide.Plugins
                     value != null && value.PlayerCombatEncounters > 0);
                 double percent = Math.Min(100d, aggregate.PlayerCombatEncounters * 100d / target);
                 summary += "\n" + Msg(
-                    "TelemetryReadinessLineV1",
+                    "TelemetryReadinessLineV2",
                     userId,
                     pair.Key,
                     aggregate.PlayerCombatEncounters,

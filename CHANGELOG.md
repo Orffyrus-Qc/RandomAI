@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.10.2 — 2026-08-30
+
+- Added an offline PowerShell analyzer for exported summary and roll-cell CSV files.
+- Added strict schema, numeric, lifecycle, subset, duplicate-cell, and summary/matrix validation.
+- Added common/rare sample targets, Wilson 95% confidence intervals, cell-attribution coverage, and minimum cell-sample gating.
+- Added deterministic regression tests covering complete, migrated-partial, invalid, and empty datasets.
+- Clarified readiness output so player-involved NPC deaths and escapes cannot be mistaken for player deaths.
+
 ## 1.10.1 — 2026-08-30
 
 - Added `npc.telemetry export` for deterministic, analysis-ready summary and speed-by-health matrix CSV files.
