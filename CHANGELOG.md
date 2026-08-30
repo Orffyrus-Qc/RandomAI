@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.10.0 — 2026-08-30
+
+- Added per-prefab 0.1x speed-by-health performance cells that attribute outcomes, time-to-kill, and effective damage to the exact rolled multiplier buckets.
+- Added player-combat encounter counters without storing player identity or raw encounter records.
+- Added `npc.telemetry matrix <prefab>` for roll-cell inspection.
+- Added `npc.telemetry readiness [prefab] [target]`, defaulting to 200 player-combat encounters per prefab.
+- Excluded NPC-only combat, administrative removals, and reload-censored sessions from readiness progress.
+- Migrated telemetry to data schema 3, preserving schema 2 aggregates while starting performance cells fresh.
+
 ## 1.9.1 — 2026-08-30
 
 - Replaced NPC-lifetime telemetry with inactivity-bounded combat encounters that begin on first effective damage.

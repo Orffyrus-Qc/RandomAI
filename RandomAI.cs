@@ -7,13 +7,13 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Random AI", "Orffyrus", "1.9.1")]
+    [Info("Random AI", "Orffyrus", "1.10.0")]
     [Description("Applies configurable speed and health variation to supported Rust scientist and animal NPCs, including current Gen2 AI controllers.")]
     public class RandomAI : RustPlugin
     {
         private const string AdminPermission = "randomai.npc.admin";
         private const int CurrentConfigVersion = 4;
-        private const int CurrentTelemetryDataVersion = 2;
+        private const int CurrentTelemetryDataVersion = 3;
         private const string TelemetryDataFileName = "RandomAI_Telemetry";
         private const float TelemetrySaveIntervalSeconds = 300f;
         private const float TelemetrySweepIntervalSeconds = 5f;
@@ -114,6 +114,9 @@ namespace Oxide.Plugins
         {
             public long Spawns { get; set; }
             public long CompletedSamples { get; set; }
+            public long PlayerCombatEncounters { get; set; }
+            public long PlayerInvolvedDeaths { get; set; }
+            public long PlayerInvolvedEscapes { get; set; }
             public long Deaths { get; set; }
             public long TimedDeaths { get; set; }
             public long PlayerKills { get; set; }
@@ -132,12 +135,38 @@ namespace Oxide.Plugins
             public Dictionary<string, long> SpeedBuckets { get; set; } = new Dictionary<string, long>();
             public Dictionary<string, long> HealthBuckets { get; set; } = new Dictionary<string, long>();
             public Dictionary<string, long> TimeToKillBuckets { get; set; } = new Dictionary<string, long>();
+            public Dictionary<string, TelemetryPerformanceCell> PerformanceCells { get; set; } = new Dictionary<string, TelemetryPerformanceCell>();
+        }
+
+        public class TelemetryPerformanceCell
+        {
+            public string SpeedBucket { get; set; }
+            public string HealthBucket { get; set; }
+            public long Spawns { get; set; }
+            public long CompletedEncounters { get; set; }
+            public long PlayerCombatEncounters { get; set; }
+            public long PlayerInvolvedDeaths { get; set; }
+            public long PlayerInvolvedEscapes { get; set; }
+            public long Deaths { get; set; }
+            public long PlayerKills { get; set; }
+            public long NpcKills { get; set; }
+            public long EnvironmentalDeaths { get; set; }
+            public long EscapedEncounters { get; set; }
+            public long AdministrativeRemovals { get; set; }
+            public long CensoredSamples { get; set; }
+            public long TimedDeaths { get; set; }
+            public double TotalTimeToKillSeconds { get; set; }
+            public double TotalDamageReceived { get; set; }
+            public double TotalDamageDealt { get; set; }
         }
 
         private class TelemetryEncounter
         {
             public string PrefabName { get; set; }
+            public string SpeedBucket { get; set; }
+            public string HealthBucket { get; set; }
             public bool InCombat { get; set; }
+            public bool PlayerInvolved { get; set; }
             public float CombatStartedAt { get; set; }
             public float LastCombatAt { get; set; }
             public double DamageReceived { get; set; }
@@ -169,12 +198,19 @@ namespace Oxide.Plugins
                 ["InspectFailed"] = "Failed to inspect NPC: {0}",
                 ["TelemetryStatusV2"] = "Telemetry is {0} ({1:F0}s inactivity timeout). Tracked NPCs: {2}; active encounters: {3}; prefab groups: {4}; recorded spawns: {5}; completed encounters: {6}.",
                 ["TelemetrySummaryHeaderV2"] = "RandomAI encounter telemetry summary ({0} prefab groups):",
-                ["TelemetrySummaryLineV2"] = "{0}: spawns {1}, encounters {2}, deaths {3} (player {4}, NPC {5}, environment {6}), escaped {7}, admin/censored {8}/{9}, mean TTK {10:F1}s, mean speed {11:F2}x, mean health {12:F2}x, damage in/out {13:F1}/{14:F1}",
+                ["TelemetrySummaryLineV3"] = "{0}: spawns {1}, encounters {2}, player-combat {3}, deaths {4} (player {5}, NPC {6}, environment {7}), escaped {8}, admin/censored {9}/{10}, mean TTK {11:F1}s, mean speed {12:F2}x, mean health {13:F2}x, damage in/out {14:F1}/{15:F1}",
                 ["TelemetryNoDataV1"] = "No telemetry data is available for '{0}'.",
                 ["TelemetrySavedV1"] = "RandomAI telemetry saved.",
                 ["TelemetryResetPromptV1"] = "Use 'npc.telemetry reset confirm' to clear all aggregate telemetry data.",
                 ["TelemetryResetV2"] = "RandomAI aggregate telemetry was reset; active supported NPCs now begin fresh encounter tracking.",
-                ["TelemetryUsageV1"] = "Usage: npc.telemetry [status|summary [prefab]|save|reset confirm]",
+                ["TelemetryUsageV2"] = "Usage: npc.telemetry [status|summary [prefab]|matrix <prefab>|readiness [prefab] [target]|save|reset confirm]",
+                ["TelemetryMatrixUsageV1"] = "Usage: npc.telemetry matrix <prefab>",
+                ["TelemetryMatrixHeaderV1"] = "RandomAI speed x health matrix for {0} ({1} cells; showing {2}):",
+                ["TelemetryMatrixLineV1"] = "speed {0}x / health {1}x: spawns {2}, encounters {3}, player-combat {4}, deaths {5} (P/N/E {6}/{7}/{8}), escaped {9}, admin/censored {10}/{11}, mean TTK {12:F1}s, damage in/out {13:F1}/{14:F1}",
+                ["TelemetryMatrixNoDataV1"] = "No speed x health performance cells are available for '{0}'.",
+                ["TelemetryReadinessHeaderV1"] = "RandomAI tuning readiness (target {0} player-combat encounters per prefab):",
+                ["TelemetryReadinessLineV1"] = "{0}: player-combat {1}/{2} ({3:F0}%), player deaths {4}, player escapes {5}, populated roll cells {6}.",
+                ["TelemetryReadinessTargetV1"] = "Readiness target must be an integer from 1 to 100000.",
                 ["TelemetryConfigStateV2"] = "Telemetry collection: {0} ({1:F0}s inactivity timeout)."
             }, this);
         }
@@ -269,18 +305,25 @@ namespace Oxide.Plugins
                 return;
             }
 
+            BaseEntity attacker = info.Initiator as BaseEntity;
+            BasePlayer attackingPlayer = attacker as BasePlayer;
+            bool attackerIsPlayer = attackingPlayer != null && !attackingPlayer.IsNpc;
+
             TelemetryEncounter victimEncounter;
             if (entity != null && entity.net != null && activeTelemetry.TryGetValue(entity.net.ID, out victimEncounter))
             {
                 MarkTelemetryCombat(victimEncounter);
+                victimEncounter.PlayerInvolved |= attackerIsPlayer;
                 victimEncounter.DamageReceived += effectiveDamage;
             }
 
-            BaseEntity attacker = info.Initiator as BaseEntity;
+            BasePlayer victimPlayer = entity as BasePlayer;
+            bool victimIsPlayer = victimPlayer != null && !victimPlayer.IsNpc;
             TelemetryEncounter attackerEncounter;
             if (attacker != null && attacker.net != null && activeTelemetry.TryGetValue(attacker.net.ID, out attackerEncounter))
             {
                 MarkTelemetryCombat(attackerEncounter);
+                attackerEncounter.PlayerInvolved |= victimIsPlayer;
                 attackerEncounter.DamageDealt += effectiveDamage;
             }
         }
@@ -588,12 +631,19 @@ namespace Oxide.Plugins
                     MigrateTelemetryAggregateToV2(aggregate);
                 }
 
-                EnsureTelemetryBuckets(aggregate);
+                EnsureTelemetryCollections(aggregate);
             }
 
             if (previousVersion > 0 && previousVersion < CurrentTelemetryDataVersion)
             {
-                PrintWarning("Migrated telemetry to encounter schema v2. Legacy lifecycle outcome, timing, and damage totals were cleared because they are not comparable to combat-session measurements.");
+                if (previousVersion < 2)
+                {
+                    PrintWarning("Migrated telemetry to schema v3. Legacy lifecycle measurements were cleared; speed x health performance cells begin fresh.");
+                }
+                else
+                {
+                    PrintWarning("Migrated telemetry to schema v3. Existing aggregate encounter data was preserved; speed x health performance cells begin fresh.");
+                }
                 SaveTelemetryData();
             }
         }
@@ -601,6 +651,9 @@ namespace Oxide.Plugins
         private void MigrateTelemetryAggregateToV2(TelemetryAggregate aggregate)
         {
             aggregate.CompletedSamples = 0;
+            aggregate.PlayerCombatEncounters = 0;
+            aggregate.PlayerInvolvedDeaths = 0;
+            aggregate.PlayerInvolvedEscapes = 0;
             aggregate.Deaths = 0;
             aggregate.TimedDeaths = 0;
             aggregate.PlayerKills = 0;
@@ -615,7 +668,7 @@ namespace Oxide.Plugins
             aggregate.TimeToKillBuckets = new Dictionary<string, long>();
         }
 
-        private void EnsureTelemetryBuckets(TelemetryAggregate aggregate)
+        private void EnsureTelemetryCollections(TelemetryAggregate aggregate)
         {
             if (aggregate.SpeedBuckets == null)
             {
@@ -631,6 +684,19 @@ namespace Oxide.Plugins
             {
                 aggregate.TimeToKillBuckets = new Dictionary<string, long>();
             }
+
+            if (aggregate.PerformanceCells == null)
+            {
+                aggregate.PerformanceCells = new Dictionary<string, TelemetryPerformanceCell>();
+            }
+
+            foreach (string key in aggregate.PerformanceCells.Keys.ToList())
+            {
+                if (string.IsNullOrWhiteSpace(key) || aggregate.PerformanceCells[key] == null)
+                {
+                    aggregate.PerformanceCells.Remove(key);
+                }
+            }
         }
 
         private TelemetryAggregate GetTelemetryAggregate(string prefabName)
@@ -643,8 +709,29 @@ namespace Oxide.Plugins
                 telemetryData.Npcs[prefabName] = aggregate;
             }
 
-            EnsureTelemetryBuckets(aggregate);
+            EnsureTelemetryCollections(aggregate);
             return aggregate;
+        }
+
+        private TelemetryPerformanceCell GetTelemetryPerformanceCell(
+            TelemetryAggregate aggregate,
+            string speedBucket,
+            string healthBucket)
+        {
+            EnsureTelemetryCollections(aggregate);
+            string key = $"{speedBucket}|{healthBucket}";
+            TelemetryPerformanceCell cell;
+            if (!aggregate.PerformanceCells.TryGetValue(key, out cell) || cell == null)
+            {
+                cell = new TelemetryPerformanceCell
+                {
+                    SpeedBucket = speedBucket,
+                    HealthBucket = healthBucket
+                };
+                aggregate.PerformanceCells[key] = cell;
+            }
+
+            return cell;
         }
 
         private void StartTelemetry(BaseEntity entity, NpcModifiers modifiers)
@@ -657,17 +744,24 @@ namespace Oxide.Plugins
 
             string prefabName = NormalizePrefabName(entity.ShortPrefabName);
             TelemetryAggregate aggregate = GetTelemetryAggregate(prefabName);
+            string speedBucket = GetMultiplierBucket(modifiers.SpeedMultiplier);
+            string healthBucket = GetMultiplierBucket(modifiers.HealthMultiplier);
             aggregate.Spawns++;
             aggregate.SumSpeedMultiplier += modifiers.SpeedMultiplier;
             aggregate.SumSpeedMultiplierSquared += modifiers.SpeedMultiplier * modifiers.SpeedMultiplier;
             aggregate.SumHealthMultiplier += modifiers.HealthMultiplier;
             aggregate.SumHealthMultiplierSquared += modifiers.HealthMultiplier * modifiers.HealthMultiplier;
-            IncrementBucket(aggregate.SpeedBuckets, GetMultiplierBucket(modifiers.SpeedMultiplier));
-            IncrementBucket(aggregate.HealthBuckets, GetMultiplierBucket(modifiers.HealthMultiplier));
+            IncrementBucket(aggregate.SpeedBuckets, speedBucket);
+            IncrementBucket(aggregate.HealthBuckets, healthBucket);
+
+            TelemetryPerformanceCell cell = GetTelemetryPerformanceCell(aggregate, speedBucket, healthBucket);
+            cell.Spawns++;
 
             activeTelemetry[entity.net.ID] = new TelemetryEncounter
             {
-                PrefabName = prefabName
+                PrefabName = prefabName,
+                SpeedBucket = speedBucket,
+                HealthBucket = healthBucket
             };
         }
 
@@ -734,22 +828,48 @@ namespace Oxide.Plugins
         private void FinalizeTelemetrySession(TelemetryEncounter encounter, string outcome, HitInfo hitInfo)
         {
             TelemetryAggregate aggregate = GetTelemetryAggregate(encounter.PrefabName);
+            TelemetryPerformanceCell cell = GetTelemetryPerformanceCell(
+                aggregate,
+                encounter.SpeedBucket,
+                encounter.HealthBucket);
             float duration = Mathf.Max(0f, Time.realtimeSinceStartup - encounter.CombatStartedAt);
             aggregate.CompletedSamples++;
             aggregate.TotalDamageReceived += encounter.DamageReceived;
             aggregate.TotalDamageDealt += encounter.DamageDealt;
+            cell.CompletedEncounters++;
+            cell.TotalDamageReceived += encounter.DamageReceived;
+            cell.TotalDamageDealt += encounter.DamageDealt;
+
+            if (encounter.PlayerInvolved && (outcome == "death" || outcome == "escaped"))
+            {
+                aggregate.PlayerCombatEncounters++;
+                cell.PlayerCombatEncounters++;
+                if (outcome == "death")
+                {
+                    aggregate.PlayerInvolvedDeaths++;
+                    cell.PlayerInvolvedDeaths++;
+                }
+                else
+                {
+                    aggregate.PlayerInvolvedEscapes++;
+                    cell.PlayerInvolvedEscapes++;
+                }
+            }
 
             if (outcome == "administrative")
             {
                 aggregate.AdministrativeRemovals++;
+                cell.AdministrativeRemovals++;
             }
             else if (outcome == "escaped")
             {
                 aggregate.EscapedEncounters++;
+                cell.EscapedEncounters++;
             }
             else if (outcome != "death")
             {
                 aggregate.CensoredSamples++;
+                cell.CensoredSamples++;
             }
             else
             {
@@ -757,23 +877,30 @@ namespace Oxide.Plugins
                 aggregate.TimedDeaths++;
                 aggregate.TotalTimeToKillSeconds += duration;
                 IncrementBucket(aggregate.TimeToKillBuckets, GetTimeToKillBucket(duration));
+                cell.Deaths++;
+                cell.TimedDeaths++;
+                cell.TotalTimeToKillSeconds += duration;
                 BaseEntity attacker = hitInfo == null ? null : hitInfo.Initiator as BaseEntity;
                 BasePlayer player = attacker as BasePlayer;
                 if (player != null && !player.IsNpc)
                 {
                     aggregate.PlayerKills++;
+                    cell.PlayerKills++;
                 }
                 else if (attacker != null && attacker.net != null && activeTelemetry.ContainsKey(attacker.net.ID))
                 {
                     aggregate.NpcKills++;
+                    cell.NpcKills++;
                 }
                 else
                 {
                     aggregate.EnvironmentalDeaths++;
+                    cell.EnvironmentalDeaths++;
                 }
             }
 
             encounter.InCombat = false;
+            encounter.PlayerInvolved = false;
             encounter.CombatStartedAt = 0f;
             encounter.LastCombatAt = 0f;
             encounter.DamageReceived = 0d;
@@ -1341,9 +1468,21 @@ namespace Oxide.Plugins
                 return;
             }
 
+            if (action == "matrix")
+            {
+                ExecuteTelemetryMatrixCommand(player, args);
+                return;
+            }
+
+            if (action == "readiness")
+            {
+                ExecuteTelemetryReadinessCommand(player, args);
+                return;
+            }
+
             if (action != "summary")
             {
-                Reply(player, "TelemetryUsageV1");
+                Reply(player, "TelemetryUsageV2");
                 return;
             }
 
@@ -1378,11 +1517,12 @@ namespace Oxide.Plugins
                 double meanSpeed = aggregate.Spawns > 0 ? aggregate.SumSpeedMultiplier / aggregate.Spawns : 0d;
                 double meanHealth = aggregate.Spawns > 0 ? aggregate.SumHealthMultiplier / aggregate.Spawns : 0d;
                 summary += "\n" + Msg(
-                    "TelemetrySummaryLineV2",
+                    "TelemetrySummaryLineV3",
                     userId,
                     pair.Key,
                     aggregate.Spawns,
                     aggregate.CompletedSamples,
+                    aggregate.PlayerCombatEncounters,
                     aggregate.Deaths,
                     aggregate.PlayerKills,
                     aggregate.NpcKills,
@@ -1395,6 +1535,146 @@ namespace Oxide.Plugins
                     meanHealth,
                     aggregate.TotalDamageReceived,
                     aggregate.TotalDamageDealt);
+            }
+
+            ReplyText(player, summary);
+        }
+
+        private void ExecuteTelemetryMatrixCommand(BasePlayer player, string[] args)
+        {
+            if (args.Length < 2)
+            {
+                Reply(player, "TelemetryMatrixUsageV1");
+                return;
+            }
+
+            string prefabName = NormalizePrefabName(args[1]);
+            TelemetryAggregate aggregate;
+            if (string.IsNullOrEmpty(prefabName)
+                || !telemetryData.Npcs.TryGetValue(prefabName, out aggregate)
+                || aggregate == null)
+            {
+                Reply(player, "TelemetryMatrixNoDataV1", prefabName);
+                return;
+            }
+
+            EnsureTelemetryCollections(aggregate);
+            List<TelemetryPerformanceCell> cells = aggregate.PerformanceCells.Values
+                .Where(value => value != null && value.Spawns > 0)
+                .OrderByDescending(value => value.CompletedEncounters)
+                .ThenByDescending(value => value.Spawns)
+                .ThenBy(value => value.SpeedBucket)
+                .ThenBy(value => value.HealthBucket)
+                .Take(12)
+                .ToList();
+            if (cells.Count == 0)
+            {
+                Reply(player, "TelemetryMatrixNoDataV1", prefabName);
+                return;
+            }
+
+            string userId = player == null ? null : player.UserIDString;
+            string summary = Msg(
+                "TelemetryMatrixHeaderV1",
+                userId,
+                prefabName,
+                aggregate.PerformanceCells.Count,
+                cells.Count);
+            foreach (TelemetryPerformanceCell cell in cells)
+            {
+                double meanTimeToKill = cell.TimedDeaths > 0
+                    ? cell.TotalTimeToKillSeconds / cell.TimedDeaths
+                    : 0d;
+                summary += "\n" + Msg(
+                    "TelemetryMatrixLineV1",
+                    userId,
+                    cell.SpeedBucket,
+                    cell.HealthBucket,
+                    cell.Spawns,
+                    cell.CompletedEncounters,
+                    cell.PlayerCombatEncounters,
+                    cell.Deaths,
+                    cell.PlayerKills,
+                    cell.NpcKills,
+                    cell.EnvironmentalDeaths,
+                    cell.EscapedEncounters,
+                    cell.AdministrativeRemovals,
+                    cell.CensoredSamples,
+                    meanTimeToKill,
+                    cell.TotalDamageReceived,
+                    cell.TotalDamageDealt);
+            }
+
+            ReplyText(player, summary);
+        }
+
+        private void ExecuteTelemetryReadinessCommand(BasePlayer player, string[] args)
+        {
+            const int defaultTarget = 200;
+            string requestedPrefab = null;
+            int target = defaultTarget;
+            int parsedTarget;
+            if (args.Length > 1)
+            {
+                if (int.TryParse(args[1], out parsedTarget))
+                {
+                    target = parsedTarget;
+                }
+                else
+                {
+                    requestedPrefab = NormalizePrefabName(args[1]);
+                }
+            }
+
+            if (args.Length > 2 && !int.TryParse(args[2], out target))
+            {
+                Reply(player, "TelemetryReadinessTargetV1");
+                return;
+            }
+
+            if (target < 1 || target > 100000)
+            {
+                Reply(player, "TelemetryReadinessTargetV1");
+                return;
+            }
+
+            IEnumerable<KeyValuePair<string, TelemetryAggregate>> rows = telemetryData.Npcs
+                .Where(pair => pair.Value != null);
+            if (!string.IsNullOrEmpty(requestedPrefab))
+            {
+                rows = rows.Where(pair => string.Equals(pair.Key, requestedPrefab, StringComparison.OrdinalIgnoreCase));
+            }
+
+            List<KeyValuePair<string, TelemetryAggregate>> selectedRows = rows
+                .OrderByDescending(pair => pair.Value.PlayerCombatEncounters)
+                .ThenByDescending(pair => pair.Value.Spawns)
+                .Take(string.IsNullOrEmpty(requestedPrefab) ? 10 : 1)
+                .ToList();
+            if (selectedRows.Count == 0)
+            {
+                Reply(player, "TelemetryNoDataV1", requestedPrefab ?? "any prefab");
+                return;
+            }
+
+            string userId = player == null ? null : player.UserIDString;
+            string summary = Msg("TelemetryReadinessHeaderV1", userId, target);
+            foreach (KeyValuePair<string, TelemetryAggregate> pair in selectedRows)
+            {
+                TelemetryAggregate aggregate = pair.Value;
+                EnsureTelemetryCollections(aggregate);
+                int populatedCells = aggregate.PerformanceCells.Values.Count(value =>
+                    value != null && value.PlayerCombatEncounters > 0);
+                double percent = Math.Min(100d, aggregate.PlayerCombatEncounters * 100d / target);
+                summary += "\n" + Msg(
+                    "TelemetryReadinessLineV1",
+                    userId,
+                    pair.Key,
+                    aggregate.PlayerCombatEncounters,
+                    target,
+                    percent,
+                    aggregate.PlayerInvolvedDeaths,
+                    aggregate.PlayerInvolvedEscapes,
+                    populatedCells);
             }
 
             ReplyText(player, summary);

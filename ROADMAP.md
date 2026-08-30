@@ -17,7 +17,8 @@ The plugin now has a current-Rust compatibility foundation. The next work should
 - Completed in 1.9.0: opt-in aggregate telemetry for prefab, rolled multipliers, effective damage dealt/taken, killer category, and outcomes. No player identity or raw encounter records are stored.
 - Completed in 1.9.1: inactivity-bounded combat sessions, escape rate, combat-start time-to-kill, repeated encounters per NPC, and separate admin/reload interruptions.
 - Completed in 1.9.1: multiplier and time-to-kill histograms, periodic persistence, summaries, confirmed-reset tooling, and schema migration for incompatible lifecycle measurements.
-- Collect at least 200 ordinary encounters per common NPC family and 50 per rare/boss family on a staging server.
+- Completed in 1.10.0: exact speed-by-health roll attribution, player-combat-only sample counts, matrix inspection, readiness targets, and privacy-preserving telemetry schema 3 migration.
+- Enable telemetry on a staging server and collect at least 200 player-combat encounters per common NPC family and 50 per rare/boss family. Use `/npc.telemetry readiness 200` for common families and `/npc.telemetry readiness <prefab> 50` for rare families.
 - Define target difficulty bands for wildlife, ordinary scientists, heavy scientists, and aquatic threats.
 - Recenter the legacy ranges using median time-to-kill, escape rate, and damage received; review the aggressive wolf/panther/tiger speed caps first.
 - Publish the dataset summary and rationale before changing defaults.

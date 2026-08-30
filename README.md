@@ -12,7 +12,7 @@ uMod listing: https://umod.org/plugins/0EKYme2KXv
 - Reverts tracked speed and max-health changes on unload while preserving each NPC's health percentage
 - Migrates existing configuration by adding missing keys without replacing valid custom ranges
 - Validates finite, positive ranges and rejects excessive speed (over 5x) or health (over 10x) values
-- Provides opt-in aggregate balance telemetry without storing player identities or raw encounter logs
+- Provides opt-in aggregate balance telemetry, including exact 0.1x speed-by-health performance cells, without storing player identities or raw encounter logs
 - Optional verbose debug logging
 - All player-facing messages use the Lang API
 
@@ -31,6 +31,8 @@ Chat commands use a `/` prefix. Console commands use the same names without `/`.
 - `/npc.inspect` - chat only; look at an NPC within 10m to see its current speed/health multipliers and original values
 - `/npc.telemetry status` - show whether collection is enabled, the inactivity timeout, and aggregate encounter counts
 - `/npc.telemetry summary [prefab]` - show the ten largest prefab summaries or one exact prefab
+- `/npc.telemetry matrix <prefab>` - show the busiest speed-by-health roll cells for one exact prefab
+- `/npc.telemetry readiness [prefab] [target]` - compare player-combat samples with a target (default 200)
 - `/npc.telemetry save` - immediately persist the aggregate dataset
 - `/npc.telemetry reset confirm` - clear the aggregate dataset and begin fresh encounter tracking
 
@@ -63,8 +65,9 @@ Compatibility aliases keep older configurations useful: `wolf2` uses `wolf`, `si
 
 - Multipliers are rolled once per NPC on spawn and are not re-rolled while the NPC is alive.
 - Existing NPCs are modified when the plugin is loaded after server startup.
-- Telemetry is saved to `oxide/data/RandomAI_Telemetry.json` every five minutes, on server save/unload, and on request. It contains per-prefab totals and buckets only—never player names, IDs, or raw encounter rows.
+- Telemetry is saved to `oxide/data/RandomAI_Telemetry.json` every five minutes, on server save/unload, and on request. It contains per-prefab totals and aggregate speed-by-health cells only—never player names, IDs, or raw encounter rows.
 - Combat timing begins on the first effective damage, not when the NPC spawns. Inactivity closes a session as an escape, and later damage can begin another encounter for the same NPC.
 - Recorded damage is capped at the victim's remaining health to prevent overkill from distorting results. Time-to-kill statistics include death encounters only; escapes, administrative removals, and reload-censored encounters are counted separately.
-- Upgrading telemetry data from schema 1 to 2 keeps spawn/roll distributions but clears legacy lifecycle outcome, timing, and damage totals because they are not comparable to bounded combat sessions.
+- Readiness counts only completed death or escape encounters involving a real player. NPC-only combat, administrative removals, and reload-censored sessions cannot make a family appear ready for tuning.
+- Upgrading telemetry data from schema 1 clears incompatible lifecycle measurements. Upgrading schema 2 data to schema 3 preserves its encounter aggregates while beginning the new speed-by-health performance cells fresh.
 - The shipped ranges are compatibility defaults, not final balance recommendations. See [ROADMAP.md](ROADMAP.md) for the tuning plan.
