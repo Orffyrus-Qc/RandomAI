@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.9.1 — 2026-08-30
+
+- Replaced NPC-lifetime telemetry with inactivity-bounded combat encounters that begin on first effective damage.
+- Added escape/disengagement outcomes and support for multiple encounters per tracked NPC.
+- Changed mean time-to-kill and duration histograms to use death encounters only.
+- Added a validated `TelemetryEncounterTimeoutSeconds` setting (10–600 seconds, default 60) and migrated configuration to schema 4.
+- Migrated aggregate data to schema 2 while preserving roll distributions and clearing incompatible lifecycle measurements.
+- Kept administrative removals and plugin-reload interruptions separate from deaths, escapes, and time-to-kill.
+- Excluded corpse entities from the broad Scientist2 compatibility rule.
+
 ## 1.9.0 — 2026-08-30
 
 - Added disabled-by-default, anonymous aggregate balance telemetry.

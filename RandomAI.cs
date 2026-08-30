@@ -7,15 +7,17 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Random AI", "Orffyrus", "1.9.0")]
+    [Info("Random AI", "Orffyrus", "1.9.1")]
     [Description("Applies configurable speed and health variation to supported Rust scientist and animal NPCs, including current Gen2 AI controllers.")]
     public class RandomAI : RustPlugin
     {
         private const string AdminPermission = "randomai.npc.admin";
-        private const int CurrentConfigVersion = 3;
-        private const int CurrentTelemetryDataVersion = 1;
+        private const int CurrentConfigVersion = 4;
+        private const int CurrentTelemetryDataVersion = 2;
         private const string TelemetryDataFileName = "RandomAI_Telemetry";
         private const float TelemetrySaveIntervalSeconds = 300f;
+        private const float TelemetrySweepIntervalSeconds = 5f;
+        private const float DefaultTelemetryEncounterTimeoutSeconds = 60f;
         private const float MaxAllowedSpeedMultiplier = 5f;
         private const float MaxAllowedHealthMultiplier = 10f;
 
@@ -60,6 +62,7 @@ namespace Oxide.Plugins
             "snake",
             "tutorial",
             "zombie",
+            "corpse",
             "bottest",
             "npcplayertest",
             "frankenstein"
@@ -95,6 +98,7 @@ namespace Oxide.Plugins
             public bool DebugMode { get; set; }
             public string LogLevel { get; set; } = "Warning";
             public bool TelemetryEnabled { get; set; }
+            public float TelemetryEncounterTimeoutSeconds { get; set; } = DefaultTelemetryEncounterTimeoutSeconds;
             public Dictionary<string, NpcSettings> NpcMultipliers { get; set; } = new Dictionary<string, NpcSettings>();
         }
 
@@ -111,12 +115,14 @@ namespace Oxide.Plugins
             public long Spawns { get; set; }
             public long CompletedSamples { get; set; }
             public long Deaths { get; set; }
+            public long TimedDeaths { get; set; }
             public long PlayerKills { get; set; }
             public long NpcKills { get; set; }
             public long EnvironmentalDeaths { get; set; }
+            public long EscapedEncounters { get; set; }
             public long AdministrativeRemovals { get; set; }
             public long CensoredSamples { get; set; }
-            public double TotalLifetimeSeconds { get; set; }
+            public double TotalTimeToKillSeconds { get; set; }
             public double TotalDamageReceived { get; set; }
             public double TotalDamageDealt { get; set; }
             public double SumSpeedMultiplier { get; set; }
@@ -125,13 +131,15 @@ namespace Oxide.Plugins
             public double SumHealthMultiplierSquared { get; set; }
             public Dictionary<string, long> SpeedBuckets { get; set; } = new Dictionary<string, long>();
             public Dictionary<string, long> HealthBuckets { get; set; } = new Dictionary<string, long>();
-            public Dictionary<string, long> LifetimeBuckets { get; set; } = new Dictionary<string, long>();
+            public Dictionary<string, long> TimeToKillBuckets { get; set; } = new Dictionary<string, long>();
         }
 
         private class TelemetryEncounter
         {
             public string PrefabName { get; set; }
-            public float StartedAt { get; set; }
+            public bool InCombat { get; set; }
+            public float CombatStartedAt { get; set; }
+            public float LastCombatAt { get; set; }
             public double DamageReceived { get; set; }
             public double DamageDealt { get; set; }
         }
@@ -159,15 +167,15 @@ namespace Oxide.Plugins
                 ["NpcNotFound"] = "No NPC found or no modifiers applied.",
                 ["NoNpcInRange"] = "No NPC found within 10 units.",
                 ["InspectFailed"] = "Failed to inspect NPC: {0}",
-                ["TelemetryStatusV1"] = "Telemetry is {0}. Active samples: {1}; prefab groups: {2}; recorded spawns: {3}; completed samples: {4}.",
-                ["TelemetrySummaryHeaderV1"] = "RandomAI telemetry summary ({0} prefab groups):",
-                ["TelemetrySummaryLineV1"] = "{0}: spawns {1}, completed {2}, deaths {3} (player {4}, NPC {5}, environment {6}), admin/censored {7}/{8}, mean lifetime {9:F1}s, mean speed {10:F2}x, mean health {11:F2}x, damage in/out {12:F1}/{13:F1}",
+                ["TelemetryStatusV2"] = "Telemetry is {0} ({1:F0}s inactivity timeout). Tracked NPCs: {2}; active encounters: {3}; prefab groups: {4}; recorded spawns: {5}; completed encounters: {6}.",
+                ["TelemetrySummaryHeaderV2"] = "RandomAI encounter telemetry summary ({0} prefab groups):",
+                ["TelemetrySummaryLineV2"] = "{0}: spawns {1}, encounters {2}, deaths {3} (player {4}, NPC {5}, environment {6}), escaped {7}, admin/censored {8}/{9}, mean TTK {10:F1}s, mean speed {11:F2}x, mean health {12:F2}x, damage in/out {13:F1}/{14:F1}",
                 ["TelemetryNoDataV1"] = "No telemetry data is available for '{0}'.",
                 ["TelemetrySavedV1"] = "RandomAI telemetry saved.",
                 ["TelemetryResetPromptV1"] = "Use 'npc.telemetry reset confirm' to clear all aggregate telemetry data.",
-                ["TelemetryResetV1"] = "RandomAI aggregate telemetry was reset; active supported NPCs now begin fresh samples.",
+                ["TelemetryResetV2"] = "RandomAI aggregate telemetry was reset; active supported NPCs now begin fresh encounter tracking.",
                 ["TelemetryUsageV1"] = "Usage: npc.telemetry [status|summary [prefab]|save|reset confirm]",
-                ["TelemetryConfigStateV1"] = "Telemetry collection: {0}."
+                ["TelemetryConfigStateV2"] = "Telemetry collection: {0} ({1:F0}s inactivity timeout)."
             }, this);
         }
 
@@ -183,6 +191,7 @@ namespace Oxide.Plugins
                     SaveTelemetryData();
                 }
             });
+            timer.Every(TelemetrySweepIntervalSeconds, FinalizeInactiveTelemetryEncounters);
             Log("Plugin initialized successfully.", "Verbose");
         }
 
@@ -218,7 +227,7 @@ namespace Oxide.Plugins
             bool administrative = administrativeRemovals.Remove(id);
             if (activeTelemetry.ContainsKey(id))
             {
-                FinalizeTelemetry(id, administrative ? "administrative" : "censored", null);
+                EndTelemetryTracking(id, administrative ? "administrative" : "censored", null);
             }
 
             if (npcModifiers.Remove(id))
@@ -236,7 +245,7 @@ namespace Oxide.Plugins
 
             NetworkableId id = entity.net.ID;
             bool administrative = administrativeRemovals.Remove(id);
-            FinalizeTelemetry(id, administrative ? "administrative" : "death", info);
+            EndTelemetryTracking(id, administrative ? "administrative" : "death", info);
         }
 
         private void OnEntityTakeDamage(BaseCombatEntity entity, HitInfo info)
@@ -263,6 +272,7 @@ namespace Oxide.Plugins
             TelemetryEncounter victimEncounter;
             if (entity != null && entity.net != null && activeTelemetry.TryGetValue(entity.net.ID, out victimEncounter))
             {
+                MarkTelemetryCombat(victimEncounter);
                 victimEncounter.DamageReceived += effectiveDamage;
             }
 
@@ -270,6 +280,7 @@ namespace Oxide.Plugins
             TelemetryEncounter attackerEncounter;
             if (attacker != null && attacker.net != null && activeTelemetry.TryGetValue(attacker.net.ID, out attackerEncounter))
             {
+                MarkTelemetryCombat(attackerEncounter);
                 attackerEncounter.DamageDealt += effectiveDamage;
             }
         }
@@ -300,7 +311,7 @@ namespace Oxide.Plugins
         {
             foreach (NetworkableId id in activeTelemetry.Keys.ToList())
             {
-                FinalizeTelemetry(id, "censored", null);
+                EndTelemetryTracking(id, "censored", null);
             }
             SaveTelemetryData();
 
@@ -551,6 +562,7 @@ namespace Oxide.Plugins
                 telemetryData = CreateTelemetryData();
             }
 
+            int previousVersion = telemetryData.DataVersion;
             telemetryData.DataVersion = CurrentTelemetryDataVersion;
             if (string.IsNullOrWhiteSpace(telemetryData.StartedUtc))
             {
@@ -570,8 +582,37 @@ namespace Oxide.Plugins
                     continue;
                 }
 
-                EnsureTelemetryBuckets(telemetryData.Npcs[key]);
+                TelemetryAggregate aggregate = telemetryData.Npcs[key];
+                if (previousVersion < 2)
+                {
+                    MigrateTelemetryAggregateToV2(aggregate);
+                }
+
+                EnsureTelemetryBuckets(aggregate);
             }
+
+            if (previousVersion > 0 && previousVersion < CurrentTelemetryDataVersion)
+            {
+                PrintWarning("Migrated telemetry to encounter schema v2. Legacy lifecycle outcome, timing, and damage totals were cleared because they are not comparable to combat-session measurements.");
+                SaveTelemetryData();
+            }
+        }
+
+        private void MigrateTelemetryAggregateToV2(TelemetryAggregate aggregate)
+        {
+            aggregate.CompletedSamples = 0;
+            aggregate.Deaths = 0;
+            aggregate.TimedDeaths = 0;
+            aggregate.PlayerKills = 0;
+            aggregate.NpcKills = 0;
+            aggregate.EnvironmentalDeaths = 0;
+            aggregate.EscapedEncounters = 0;
+            aggregate.AdministrativeRemovals = 0;
+            aggregate.CensoredSamples = 0;
+            aggregate.TotalTimeToKillSeconds = 0d;
+            aggregate.TotalDamageReceived = 0d;
+            aggregate.TotalDamageDealt = 0d;
+            aggregate.TimeToKillBuckets = new Dictionary<string, long>();
         }
 
         private void EnsureTelemetryBuckets(TelemetryAggregate aggregate)
@@ -586,9 +627,9 @@ namespace Oxide.Plugins
                 aggregate.HealthBuckets = new Dictionary<string, long>();
             }
 
-            if (aggregate.LifetimeBuckets == null)
+            if (aggregate.TimeToKillBuckets == null)
             {
-                aggregate.LifetimeBuckets = new Dictionary<string, long>();
+                aggregate.TimeToKillBuckets = new Dictionary<string, long>();
             }
         }
 
@@ -626,8 +667,7 @@ namespace Oxide.Plugins
 
             activeTelemetry[entity.net.ID] = new TelemetryEncounter
             {
-                PrefabName = prefabName,
-                StartedAt = Time.realtimeSinceStartup
+                PrefabName = prefabName
             };
         }
 
@@ -643,7 +683,39 @@ namespace Oxide.Plugins
             }
         }
 
-        private void FinalizeTelemetry(NetworkableId id, string outcome, HitInfo hitInfo)
+        private void MarkTelemetryCombat(TelemetryEncounter encounter)
+        {
+            float now = Time.realtimeSinceStartup;
+            if (!encounter.InCombat)
+            {
+                encounter.InCombat = true;
+                encounter.CombatStartedAt = now;
+                encounter.DamageReceived = 0d;
+                encounter.DamageDealt = 0d;
+            }
+
+            encounter.LastCombatAt = now;
+        }
+
+        private void FinalizeInactiveTelemetryEncounters()
+        {
+            if (configData == null || !configData.TelemetryEnabled)
+            {
+                return;
+            }
+
+            float now = Time.realtimeSinceStartup;
+            float timeout = configData.TelemetryEncounterTimeoutSeconds;
+            foreach (TelemetryEncounter encounter in activeTelemetry.Values.ToList())
+            {
+                if (encounter.InCombat && now - encounter.LastCombatAt >= timeout)
+                {
+                    FinalizeTelemetrySession(encounter, "escaped", null);
+                }
+            }
+        }
+
+        private void EndTelemetryTracking(NetworkableId id, string outcome, HitInfo hitInfo)
         {
             TelemetryEncounter encounter;
             if (!activeTelemetry.TryGetValue(id, out encounter))
@@ -651,9 +723,18 @@ namespace Oxide.Plugins
                 return;
             }
 
+            if (encounter.InCombat)
+            {
+                FinalizeTelemetrySession(encounter, outcome, hitInfo);
+            }
+
             activeTelemetry.Remove(id);
+        }
+
+        private void FinalizeTelemetrySession(TelemetryEncounter encounter, string outcome, HitInfo hitInfo)
+        {
             TelemetryAggregate aggregate = GetTelemetryAggregate(encounter.PrefabName);
-            float lifetime = Mathf.Max(0f, Time.realtimeSinceStartup - encounter.StartedAt);
+            float duration = Mathf.Max(0f, Time.realtimeSinceStartup - encounter.CombatStartedAt);
             aggregate.CompletedSamples++;
             aggregate.TotalDamageReceived += encounter.DamageReceived;
             aggregate.TotalDamageDealt += encounter.DamageDealt;
@@ -661,32 +742,42 @@ namespace Oxide.Plugins
             if (outcome == "administrative")
             {
                 aggregate.AdministrativeRemovals++;
-                return;
             }
-
-            if (outcome != "death")
+            else if (outcome == "escaped")
+            {
+                aggregate.EscapedEncounters++;
+            }
+            else if (outcome != "death")
             {
                 aggregate.CensoredSamples++;
-                return;
-            }
-
-            aggregate.Deaths++;
-            aggregate.TotalLifetimeSeconds += lifetime;
-            IncrementBucket(aggregate.LifetimeBuckets, GetLifetimeBucket(lifetime));
-            BaseEntity attacker = hitInfo == null ? null : hitInfo.Initiator as BaseEntity;
-            BasePlayer player = attacker as BasePlayer;
-            if (player != null && !player.IsNpc)
-            {
-                aggregate.PlayerKills++;
-            }
-            else if (attacker != null && attacker.net != null && activeTelemetry.ContainsKey(attacker.net.ID))
-            {
-                aggregate.NpcKills++;
             }
             else
             {
-                aggregate.EnvironmentalDeaths++;
+                aggregate.Deaths++;
+                aggregate.TimedDeaths++;
+                aggregate.TotalTimeToKillSeconds += duration;
+                IncrementBucket(aggregate.TimeToKillBuckets, GetTimeToKillBucket(duration));
+                BaseEntity attacker = hitInfo == null ? null : hitInfo.Initiator as BaseEntity;
+                BasePlayer player = attacker as BasePlayer;
+                if (player != null && !player.IsNpc)
+                {
+                    aggregate.PlayerKills++;
+                }
+                else if (attacker != null && attacker.net != null && activeTelemetry.ContainsKey(attacker.net.ID))
+                {
+                    aggregate.NpcKills++;
+                }
+                else
+                {
+                    aggregate.EnvironmentalDeaths++;
+                }
             }
+
+            encounter.InCombat = false;
+            encounter.CombatStartedAt = 0f;
+            encounter.LastCombatAt = 0f;
+            encounter.DamageReceived = 0d;
+            encounter.DamageDealt = 0d;
         }
 
         private void IncrementBucket(Dictionary<string, long> buckets, string key)
@@ -705,7 +796,7 @@ namespace Oxide.Plugins
             return $"{lower.ToString("0.0", CultureInfo.InvariantCulture)}-{upper.ToString("0.0", CultureInfo.InvariantCulture)}";
         }
 
-        private string GetLifetimeBucket(float seconds)
+        private string GetTimeToKillBucket(float seconds)
         {
             if (seconds < 15f) return "<15s";
             if (seconds < 30f) return "15-30s";
@@ -746,7 +837,7 @@ namespace Oxide.Plugins
             {
                 foreach (NetworkableId id in activeTelemetry.Keys.ToList())
                 {
-                    FinalizeTelemetry(id, "censored", null);
+                    EndTelemetryTracking(id, "censored", null);
                 }
                 SaveTelemetryData();
             }
@@ -930,6 +1021,15 @@ namespace Oxide.Plugins
                 changed = true;
             }
 
+            if (!IsFinitePositive(configData.TelemetryEncounterTimeoutSeconds)
+                || configData.TelemetryEncounterTimeoutSeconds < 10f
+                || configData.TelemetryEncounterTimeoutSeconds > 600f)
+            {
+                configData.TelemetryEncounterTimeoutSeconds = DefaultTelemetryEncounterTimeoutSeconds;
+                PrintWarning("TelemetryEncounterTimeoutSeconds must be between 10 and 600 seconds; reset to 60 seconds.");
+                changed = true;
+            }
+
             if (configData.ConfigVersion != CurrentConfigVersion)
             {
                 configData.ConfigVersion = CurrentConfigVersion;
@@ -952,6 +1052,7 @@ namespace Oxide.Plugins
                 DebugMode = false,
                 LogLevel = "Warning",
                 TelemetryEnabled = false,
+                TelemetryEncounterTimeoutSeconds = DefaultTelemetryEncounterTimeoutSeconds,
                 NpcMultipliers = new Dictionary<string, NpcSettings>
                 {
                     ["default"] = Settings(0.8f, 1.2f, 0.8f, 1.2f),
@@ -1140,9 +1241,10 @@ namespace Oxide.Plugins
 
                 string message = Msg("ConfigReloaded", player == null ? null : player.UserIDString);
                 message += "\n" + Msg(
-                    "TelemetryConfigStateV1",
+                    "TelemetryConfigStateV2",
                     player == null ? null : player.UserIDString,
-                    configData.TelemetryEnabled ? "enabled" : "disabled");
+                    configData.TelemetryEnabled ? "enabled" : "disabled",
+                    configData.TelemetryEncounterTimeoutSeconds);
                 if (args.Length > 0 && string.Equals(args[0], "details", StringComparison.OrdinalIgnoreCase))
                 {
                     message += Msg("ConfigReloadedDetailsHeader", player == null ? null : player.UserIDString);
@@ -1202,9 +1304,11 @@ namespace Oxide.Plugins
                 long completed = telemetryData.Npcs.Values.Sum(value => value == null ? 0L : value.CompletedSamples);
                 Reply(
                     player,
-                    "TelemetryStatusV1",
+                    "TelemetryStatusV2",
                     configData.TelemetryEnabled ? "enabled" : "disabled",
+                    configData.TelemetryEncounterTimeoutSeconds,
                     activeTelemetry.Count,
+                    activeTelemetry.Values.Count(value => value.InCombat),
                     telemetryData.Npcs.Count,
                     spawns,
                     completed);
@@ -1233,7 +1337,7 @@ namespace Oxide.Plugins
                     StartTelemetryForTrackedEntities();
                 }
                 SaveTelemetryData();
-                Reply(player, "TelemetryResetV1");
+                Reply(player, "TelemetryResetV2");
                 return;
             }
 
@@ -1264,17 +1368,17 @@ namespace Oxide.Plugins
             }
 
             string userId = player == null ? null : player.UserIDString;
-            string summary = Msg("TelemetrySummaryHeaderV1", userId, telemetryData.Npcs.Count);
+            string summary = Msg("TelemetrySummaryHeaderV2", userId, telemetryData.Npcs.Count);
             foreach (KeyValuePair<string, TelemetryAggregate> pair in selectedRows)
             {
                 TelemetryAggregate aggregate = pair.Value;
-                double meanLifetime = aggregate.Deaths > 0
-                    ? aggregate.TotalLifetimeSeconds / aggregate.Deaths
+                double meanTimeToKill = aggregate.TimedDeaths > 0
+                    ? aggregate.TotalTimeToKillSeconds / aggregate.TimedDeaths
                     : 0d;
                 double meanSpeed = aggregate.Spawns > 0 ? aggregate.SumSpeedMultiplier / aggregate.Spawns : 0d;
                 double meanHealth = aggregate.Spawns > 0 ? aggregate.SumHealthMultiplier / aggregate.Spawns : 0d;
                 summary += "\n" + Msg(
-                    "TelemetrySummaryLineV1",
+                    "TelemetrySummaryLineV2",
                     userId,
                     pair.Key,
                     aggregate.Spawns,
@@ -1283,9 +1387,10 @@ namespace Oxide.Plugins
                     aggregate.PlayerKills,
                     aggregate.NpcKills,
                     aggregate.EnvironmentalDeaths,
+                    aggregate.EscapedEncounters,
                     aggregate.AdministrativeRemovals,
                     aggregate.CensoredSamples,
-                    meanLifetime,
+                    meanTimeToKill,
                     meanSpeed,
                     meanHealth,
                     aggregate.TotalDamageReceived,
