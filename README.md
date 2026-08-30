@@ -33,6 +33,7 @@ Chat commands use a `/` prefix. Console commands use the same names without `/`.
 - `/npc.telemetry summary [prefab]` - show the ten largest prefab summaries or one exact prefab
 - `/npc.telemetry matrix <prefab>` - show the busiest speed-by-health roll cells for one exact prefab
 - `/npc.telemetry readiness [prefab] [target]` - compare player-combat samples with a target (default 200)
+- `/npc.telemetry export` - write deterministic aggregate and speed-by-health CSV files to `oxide/data`
 - `/npc.telemetry save` - immediately persist the aggregate dataset
 - `/npc.telemetry reset confirm` - clear the aggregate dataset and begin fresh encounter tracking
 
@@ -61,6 +62,14 @@ Chat commands use a `/` prefix. Console commands use the same names without `/`.
 
 Compatibility aliases keep older configurations useful: `wolf2` uses `wolf`, `simpleshark` uses `shark`, current tunnel and underwater dwellers use their legacy scientist keys, and current Gen2 scientists use `scientist2` unless a more specific entry exists.
 
+## Staging collection
+
+1. Begin with a staging-only dataset: run `/npc.telemetry reset confirm`, set `TelemetryEnabled` to `true`, then run `/npc.reloadconfig`.
+2. Collect ordinary player-versus-NPC encounters under representative equipment and group sizes. Do not use verifier-generated or NPC-versus-NPC sessions as balance evidence.
+3. Check common prefabs with `/npc.telemetry readiness 200` and rare prefabs with `/npc.telemetry readiness <prefab> 50`.
+4. Run `/npc.telemetry export` before analysis or server maintenance. The command writes `RandomAI_Telemetry_Summary.csv` and `RandomAI_Telemetry_Matrix.csv` in `oxide/data` using invariant numeric formatting and stable row ordering.
+5. Compare death/escape rate, death-only time-to-kill, and damage across populated roll cells before changing any range. Keep telemetry JSON and both CSV exports together so the analysis is reproducible.
+
 ## Notes
 
 - Multipliers are rolled once per NPC on spawn and are not re-rolled while the NPC is alive.
@@ -69,5 +78,6 @@ Compatibility aliases keep older configurations useful: `wolf2` uses `wolf`, `si
 - Combat timing begins on the first effective damage, not when the NPC spawns. Inactivity closes a session as an escape, and later damage can begin another encounter for the same NPC.
 - Recorded damage is capped at the victim's remaining health to prevent overkill from distorting results. Time-to-kill statistics include death encounters only; escapes, administrative removals, and reload-censored encounters are counted separately.
 - Readiness counts only completed death or escape encounters involving a real player. NPC-only combat, administrative removals, and reload-censored sessions cannot make a family appear ready for tuning.
+- CSV exports contain the same aggregate privacy shape as the telemetry JSON. They contain no player identity or raw encounter rows and are overwritten on each export.
 - Upgrading telemetry data from schema 1 clears incompatible lifecycle measurements. Upgrading schema 2 data to schema 3 preserves its encounter aggregates while beginning the new speed-by-health performance cells fresh.
 - The shipped ranges are compatibility defaults, not final balance recommendations. See [ROADMAP.md](ROADMAP.md) for the tuning plan.

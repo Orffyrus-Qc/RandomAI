@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.10.1 — 2026-08-30
+
+- Added `npc.telemetry export` for deterministic, analysis-ready summary and speed-by-health matrix CSV files.
+- Used invariant numeric formatting and stable prefab/cell ordering so exports can be compared across collection runs.
+- Kept the CSV privacy shape aggregate-only, with no player identity or raw encounter rows.
+- Added a staging collection protocol with explicit 200-sample common and 50-sample rare prefab targets.
+- Corrected telemetry reset feedback so disabled collection is no longer described as active tracking.
+
 ## 1.10.0 — 2026-08-30
 
 - Added per-prefab 0.1x speed-by-health performance cells that attribute outcomes, time-to-kill, and effective damage to the exact rolled multiplier buckets.

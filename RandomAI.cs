@@ -1,13 +1,15 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text;
 using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Random AI", "Orffyrus", "1.10.0")]
+    [Info("Random AI", "Orffyrus", "1.10.1")]
     [Description("Applies configurable speed and health variation to supported Rust scientist and animal NPCs, including current Gen2 AI controllers.")]
     public class RandomAI : RustPlugin
     {
@@ -15,6 +17,8 @@ namespace Oxide.Plugins
         private const int CurrentConfigVersion = 4;
         private const int CurrentTelemetryDataVersion = 3;
         private const string TelemetryDataFileName = "RandomAI_Telemetry";
+        private const string TelemetrySummaryCsvFileName = "RandomAI_Telemetry_Summary.csv";
+        private const string TelemetryMatrixCsvFileName = "RandomAI_Telemetry_Matrix.csv";
         private const float TelemetrySaveIntervalSeconds = 300f;
         private const float TelemetrySweepIntervalSeconds = 5f;
         private const float DefaultTelemetryEncounterTimeoutSeconds = 60f;
@@ -202,8 +206,9 @@ namespace Oxide.Plugins
                 ["TelemetryNoDataV1"] = "No telemetry data is available for '{0}'.",
                 ["TelemetrySavedV1"] = "RandomAI telemetry saved.",
                 ["TelemetryResetPromptV1"] = "Use 'npc.telemetry reset confirm' to clear all aggregate telemetry data.",
-                ["TelemetryResetV2"] = "RandomAI aggregate telemetry was reset; active supported NPCs now begin fresh encounter tracking.",
-                ["TelemetryUsageV2"] = "Usage: npc.telemetry [status|summary [prefab]|matrix <prefab>|readiness [prefab] [target]|save|reset confirm]",
+                ["TelemetryResetEnabledV1"] = "RandomAI aggregate telemetry was reset; active supported NPCs now begin fresh encounter tracking.",
+                ["TelemetryResetDisabledV1"] = "RandomAI aggregate telemetry was reset; encounter tracking remains disabled.",
+                ["TelemetryUsageV3"] = "Usage: npc.telemetry [status|summary [prefab]|matrix <prefab>|readiness [prefab] [target]|export|save|reset confirm]",
                 ["TelemetryMatrixUsageV1"] = "Usage: npc.telemetry matrix <prefab>",
                 ["TelemetryMatrixHeaderV1"] = "RandomAI speed x health matrix for {0} ({1} cells; showing {2}):",
                 ["TelemetryMatrixLineV1"] = "speed {0}x / health {1}x: spawns {2}, encounters {3}, player-combat {4}, deaths {5} (P/N/E {6}/{7}/{8}), escaped {9}, admin/censored {10}/{11}, mean TTK {12:F1}s, damage in/out {13:F1}/{14:F1}",
@@ -211,6 +216,8 @@ namespace Oxide.Plugins
                 ["TelemetryReadinessHeaderV1"] = "RandomAI tuning readiness (target {0} player-combat encounters per prefab):",
                 ["TelemetryReadinessLineV1"] = "{0}: player-combat {1}/{2} ({3:F0}%), player deaths {4}, player escapes {5}, populated roll cells {6}.",
                 ["TelemetryReadinessTargetV1"] = "Readiness target must be an integer from 1 to 100000.",
+                ["TelemetryExportedV1"] = "RandomAI telemetry exported to oxide/data/{0} and oxide/data/{1}.",
+                ["TelemetryExportFailedV1"] = "Could not export RandomAI telemetry: {0}",
                 ["TelemetryConfigStateV2"] = "Telemetry collection: {0} ({1:F0}s inactivity timeout)."
             }, this);
         }
@@ -952,6 +959,117 @@ namespace Oxide.Plugins
             }
         }
 
+        private void ExportTelemetryCsv()
+        {
+            StringBuilder summaryCsv = new StringBuilder();
+            summaryCsv.AppendLine("prefab,spawns,completed_encounters,player_combat_encounters,player_involved_deaths,player_involved_escapes,deaths,player_kills,npc_kills,environmental_deaths,escaped_encounters,administrative_removals,censored_samples,mean_ttk_seconds,mean_speed_multiplier,mean_health_multiplier,total_damage_received,total_damage_dealt,populated_roll_cells");
+
+            StringBuilder matrixCsv = new StringBuilder();
+            matrixCsv.AppendLine("prefab,speed_bucket,health_bucket,spawns,completed_encounters,player_combat_encounters,player_involved_deaths,player_involved_escapes,deaths,player_kills,npc_kills,environmental_deaths,escaped_encounters,administrative_removals,censored_samples,mean_ttk_seconds,total_damage_received,total_damage_dealt");
+
+            foreach (KeyValuePair<string, TelemetryAggregate> pair in telemetryData.Npcs
+                .Where(value => value.Value != null)
+                .OrderBy(value => value.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                TelemetryAggregate aggregate = pair.Value;
+                EnsureTelemetryCollections(aggregate);
+                double meanTimeToKill = aggregate.TimedDeaths > 0
+                    ? aggregate.TotalTimeToKillSeconds / aggregate.TimedDeaths
+                    : 0d;
+                double meanSpeed = aggregate.Spawns > 0
+                    ? aggregate.SumSpeedMultiplier / aggregate.Spawns
+                    : 0d;
+                double meanHealth = aggregate.Spawns > 0
+                    ? aggregate.SumHealthMultiplier / aggregate.Spawns
+                    : 0d;
+                int populatedCells = aggregate.PerformanceCells.Values.Count(value => value != null && value.Spawns > 0);
+                summaryCsv.AppendLine(string.Join(",", new[]
+                {
+                    EscapeCsv(pair.Key),
+                    FormatCsv(aggregate.Spawns),
+                    FormatCsv(aggregate.CompletedSamples),
+                    FormatCsv(aggregate.PlayerCombatEncounters),
+                    FormatCsv(aggregate.PlayerInvolvedDeaths),
+                    FormatCsv(aggregate.PlayerInvolvedEscapes),
+                    FormatCsv(aggregate.Deaths),
+                    FormatCsv(aggregate.PlayerKills),
+                    FormatCsv(aggregate.NpcKills),
+                    FormatCsv(aggregate.EnvironmentalDeaths),
+                    FormatCsv(aggregate.EscapedEncounters),
+                    FormatCsv(aggregate.AdministrativeRemovals),
+                    FormatCsv(aggregate.CensoredSamples),
+                    FormatCsv(meanTimeToKill),
+                    FormatCsv(meanSpeed),
+                    FormatCsv(meanHealth),
+                    FormatCsv(aggregate.TotalDamageReceived),
+                    FormatCsv(aggregate.TotalDamageDealt),
+                    FormatCsv(populatedCells)
+                }));
+
+                foreach (TelemetryPerformanceCell cell in aggregate.PerformanceCells.Values
+                    .Where(value => value != null && value.Spawns > 0)
+                    .OrderBy(value => value.SpeedBucket, StringComparer.OrdinalIgnoreCase)
+                    .ThenBy(value => value.HealthBucket, StringComparer.OrdinalIgnoreCase))
+                {
+                    double cellMeanTimeToKill = cell.TimedDeaths > 0
+                        ? cell.TotalTimeToKillSeconds / cell.TimedDeaths
+                        : 0d;
+                    matrixCsv.AppendLine(string.Join(",", new[]
+                    {
+                        EscapeCsv(pair.Key),
+                        EscapeCsv(cell.SpeedBucket),
+                        EscapeCsv(cell.HealthBucket),
+                        FormatCsv(cell.Spawns),
+                        FormatCsv(cell.CompletedEncounters),
+                        FormatCsv(cell.PlayerCombatEncounters),
+                        FormatCsv(cell.PlayerInvolvedDeaths),
+                        FormatCsv(cell.PlayerInvolvedEscapes),
+                        FormatCsv(cell.Deaths),
+                        FormatCsv(cell.PlayerKills),
+                        FormatCsv(cell.NpcKills),
+                        FormatCsv(cell.EnvironmentalDeaths),
+                        FormatCsv(cell.EscapedEncounters),
+                        FormatCsv(cell.AdministrativeRemovals),
+                        FormatCsv(cell.CensoredSamples),
+                        FormatCsv(cellMeanTimeToKill),
+                        FormatCsv(cell.TotalDamageReceived),
+                        FormatCsv(cell.TotalDamageDealt)
+                    }));
+                }
+            }
+
+            string dataDirectory = Oxide.Core.Interface.Oxide.DataDirectory;
+            Directory.CreateDirectory(dataDirectory);
+            UTF8Encoding utf8WithoutBom = new UTF8Encoding(false);
+            File.WriteAllText(Path.Combine(dataDirectory, TelemetrySummaryCsvFileName), summaryCsv.ToString(), utf8WithoutBom);
+            File.WriteAllText(Path.Combine(dataDirectory, TelemetryMatrixCsvFileName), matrixCsv.ToString(), utf8WithoutBom);
+        }
+
+        private string FormatCsv(long value)
+        {
+            return value.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private string FormatCsv(double value)
+        {
+            return value.ToString("0.###", CultureInfo.InvariantCulture);
+        }
+
+        private string EscapeCsv(string value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return string.Empty;
+            }
+
+            if (value.IndexOfAny(new[] { ',', '"', '\r', '\n' }) < 0)
+            {
+                return value;
+            }
+
+            return "\"" + value.Replace("\"", "\"\"") + "\"";
+        }
+
         private void SynchronizeTelemetryAfterConfigReload(bool wasEnabled)
         {
             if (!wasEnabled && configData.TelemetryEnabled)
@@ -1449,6 +1567,23 @@ namespace Oxide.Plugins
                 return;
             }
 
+            if (action == "export")
+            {
+                try
+                {
+                    SaveTelemetryData();
+                    ExportTelemetryCsv();
+                    Reply(player, "TelemetryExportedV1", TelemetrySummaryCsvFileName, TelemetryMatrixCsvFileName);
+                }
+                catch (Exception ex)
+                {
+                    Reply(player, "TelemetryExportFailedV1", ex.Message);
+                    Log($"Telemetry CSV export error: {ex}", "Error");
+                }
+
+                return;
+            }
+
             if (action == "reset")
             {
                 if (args.Length < 2 || !string.Equals(args[1], "confirm", StringComparison.OrdinalIgnoreCase))
@@ -1464,7 +1599,7 @@ namespace Oxide.Plugins
                     StartTelemetryForTrackedEntities();
                 }
                 SaveTelemetryData();
-                Reply(player, "TelemetryResetV2");
+                Reply(player, configData.TelemetryEnabled ? "TelemetryResetEnabledV1" : "TelemetryResetDisabledV1");
                 return;
             }
 
@@ -1482,7 +1617,7 @@ namespace Oxide.Plugins
 
             if (action != "summary")
             {
-                Reply(player, "TelemetryUsageV2");
+                Reply(player, "TelemetryUsageV3");
                 return;
             }
 
