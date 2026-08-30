@@ -9,12 +9,12 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Random AI", "Orffyrus", "1.10.2")]
-    [Description("Applies configurable speed and health variation to supported Rust scientist and animal NPCs, including current Gen2 AI controllers.")]
+    [Info("Random AI", "Orffyrus", "1.12.0")]
+    [Description("Applies interaction-driven speed, health, damage, and combat-behavior variation to supported Rust scientist, animal, and wildlife-hazard NPCs, including current Gen2 AI controllers.")]
     public class RandomAI : RustPlugin
     {
         private const string AdminPermission = "randomai.npc.admin";
-        private const int CurrentConfigVersion = 4;
+        private const int CurrentConfigVersion = 6;
         private const int CurrentTelemetryDataVersion = 3;
         private const string TelemetryDataFileName = "RandomAI_Telemetry";
         private const string TelemetrySummaryCsvFileName = "RandomAI_Telemetry_Summary.csv";
@@ -22,8 +22,24 @@ namespace Oxide.Plugins
         private const float TelemetrySaveIntervalSeconds = 300f;
         private const float TelemetrySweepIntervalSeconds = 5f;
         private const float DefaultTelemetryEncounterTimeoutSeconds = 60f;
+        private const float DefaultDebugDamageCooldownSeconds = 0.5f;
+        private const float DefaultAptitudeCheckIntervalSeconds = 60f;
+        private const float DefaultAptitudeRerollChance = 0.05f;
+        private const float DefaultAptitudeCombatCooldownSeconds = 15f;
+        private const float DefaultBehaviorDecisionChanceOnDamage = 0.2f;
+        private const float DefaultBehaviorDecisionCooldownSeconds = 6f;
+        private const float DefaultBehaviorFleeChance = 0.2f;
+        private const float DefaultBehaviorAttackChance = 0.45f;
+        private const float DefaultBehaviorFightToDeathChance = 0.2f;
+        private const float BehaviorTargetMemorySeconds = 30f;
         private const float MaxAllowedSpeedMultiplier = 5f;
         private const float MaxAllowedHealthMultiplier = 10f;
+        private const float MaxAllowedDamageMultiplier = 5f;
+
+        private const string BehaviorNeutral = "neutral";
+        private const string BehaviorFlee = "flee";
+        private const string BehaviorAttack = "attack";
+        private const string BehaviorFightToDeath = "fight-to-death";
 
         private static readonly string[] Gen2SpeedFields =
         {
@@ -44,11 +60,17 @@ namespace Oxide.Plugins
             "currentSpeed"
         };
 
+        private static readonly string[] SnakeSpeedFields =
+        {
+            "SlitherSpeed"
+        };
+
         private static readonly HashSet<string> SupportedAnimals = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "bear",
             "polarbear",
             "boar",
+            "chicken",
             "stag",
             "wolf",
             "wolf2",
@@ -56,14 +78,13 @@ namespace Oxide.Plugins
             "panther",
             "crocodile",
             "shark",
-            "simpleshark"
+            "simpleshark",
+            "snake.entity"
         };
 
         private static readonly string[] ExcludedNameFragments =
         {
             "horse",
-            "chicken",
-            "snake",
             "tutorial",
             "zombie",
             "corpse",
@@ -76,16 +97,31 @@ namespace Oxide.Plugins
         private readonly Dictionary<NetworkableId, NpcModifiers> npcModifiers = new Dictionary<NetworkableId, NpcModifiers>();
         private readonly Dictionary<NetworkableId, TelemetryEncounter> activeTelemetry = new Dictionary<NetworkableId, TelemetryEncounter>();
         private readonly HashSet<NetworkableId> administrativeRemovals = new HashSet<NetworkableId>();
+        private readonly Dictionary<NetworkableId, float> lastDebugDamageAt = new Dictionary<NetworkableId, float>();
+        private readonly HashSet<string> behaviorAdapterWarnings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private TelemetryData telemetryData;
 
         public class NpcModifiers
         {
             public float SpeedMultiplier { get; set; } = 1f;
             public float HealthMultiplier { get; set; } = 1f;
+            public float DamageMultiplier { get; set; } = 1f;
             public float OriginalMaxHealth { get; set; }
             public float OriginalPrimarySpeed { get; set; }
             public string SpeedAdapter { get; set; } = "none";
             public Dictionary<string, float> OriginalSpeedValues { get; set; } = new Dictionary<string, float>();
+            public string BehaviorDisposition { get; set; } = BehaviorNeutral;
+            public string BehaviorAdapter { get; set; } = "none";
+            public float NextAptitudeCheckAt { get; set; }
+            public float LastCombatAt { get; set; } = -1000f;
+            public float LastBehaviorDecisionAt { get; set; } = -1000f;
+            public BaseEntity LastCombatTarget { get; set; }
+            public bool HasOriginalFleeHealthThreshold { get; set; }
+            public float OriginalFleeHealthThreshold { get; set; }
+            public bool HasOriginalLowHealthSpeedSettings { get; set; }
+            public float OriginalLowHealthSpeedTriggerFraction { get; set; }
+            public float OriginalLowHealthMaxSpeedFraction { get; set; }
+            public long AptitudeRerolls { get; set; }
         }
 
         public class NpcSettings
@@ -94,15 +130,29 @@ namespace Oxide.Plugins
             public float MaxSpeedMultiplier { get; set; } = 1.2f;
             public float MinHealthMultiplier { get; set; } = 0.8f;
             public float MaxHealthMultiplier { get; set; } = 1.2f;
+            public float MinDamageMultiplier { get; set; } = 0.8f;
+            public float MaxDamageMultiplier { get; set; } = 1.2f;
         }
 
         public class ConfigData
         {
             public int ConfigVersion { get; set; } = CurrentConfigVersion;
             public bool DebugMode { get; set; }
+            public bool DebugBroadcastToAdmins { get; set; } = true;
+            public bool DebugPlayerCombatOnly { get; set; } = true;
+            public float DebugDamageCooldownSeconds { get; set; } = DefaultDebugDamageCooldownSeconds;
             public string LogLevel { get; set; } = "Warning";
             public bool TelemetryEnabled { get; set; }
             public float TelemetryEncounterTimeoutSeconds { get; set; } = DefaultTelemetryEncounterTimeoutSeconds;
+            public bool AptitudeRerollEnabled { get; set; } = true;
+            public float AptitudeCheckIntervalSeconds { get; set; } = DefaultAptitudeCheckIntervalSeconds;
+            public float AptitudeRerollChance { get; set; } = DefaultAptitudeRerollChance;
+            public float AptitudeCombatCooldownSeconds { get; set; } = DefaultAptitudeCombatCooldownSeconds;
+            public float BehaviorDecisionChanceOnDamage { get; set; } = DefaultBehaviorDecisionChanceOnDamage;
+            public float BehaviorDecisionCooldownSeconds { get; set; } = DefaultBehaviorDecisionCooldownSeconds;
+            public float BehaviorFleeChance { get; set; } = DefaultBehaviorFleeChance;
+            public float BehaviorAttackChance { get; set; } = DefaultBehaviorAttackChance;
+            public float BehaviorFightToDeathChance { get; set; } = DefaultBehaviorFightToDeathChance;
             public Dictionary<string, NpcSettings> NpcMultipliers { get; set; } = new Dictionary<string, NpcSettings>();
         }
 
@@ -194,15 +244,22 @@ namespace Oxide.Plugins
                 ["RespawnFailed"] = "Failed to remove supported NPCs: {0}",
                 ["ConfigReloaded"] = "RandomAI config reloaded!",
                 ["ConfigReloadedDetailsHeader"] = "\nLoaded NPC Types:\n",
-                ["ConfigReloadedDetailsLine"] = "- {0}: Speed [{1:F2}-{2:F2}], Health [{3:F2}-{4:F2}]\n",
+                ["ConfigReloadedDetailsLineV2"] = "- {0}: Speed [{1:F2}-{2:F2}], Health [{3:F2}-{4:F2}], Damage [{5:F2}-{6:F2}]\n",
                 ["ReloadConfigFailed"] = "Failed to reload config: {0}",
-                ["NpcInspectInfoV2"] = "NPC {0} (ID: {1})\nSpeed: {2:F2}x via {3} (Original reference: {4:F2})\nHealth: {5:F2}x (Original Max: {6:F2})",
+                ["NpcInspectInfoV4"] = "NPC {0} (ID: {1})\nSpeed: {2:F2}x via {3} (reference {4:F2}, applied {5:F2})\nHealth: {6:F2}x (current {7:F1}/{8:F1}, original max {9:F1})\nDamage: {10:F2}x\nBehavior: {11} via {12}; aptitude rerolls {13}\nActive encounter: damage received {14:F1}, damage dealt {15:F1}, player involved {16}",
                 ["NpcNotFound"] = "No NPC found or no modifiers applied.",
                 ["NoNpcInRange"] = "No NPC found within 10 units.",
                 ["InspectFailed"] = "Failed to inspect NPC: {0}",
-                ["TelemetryStatusV2"] = "Telemetry is {0} ({1:F0}s inactivity timeout). Tracked NPCs: {2}; active encounters: {3}; prefab groups: {4}; recorded spawns: {5}; completed encounters: {6}.",
+                ["DebugUsageV1"] = "Usage: npc.debug [on|off|status]",
+                ["DebugEnabledV1"] = "RandomAI debug enabled. Spawn rolls and sampled damage events are written to the server console{0}.",
+                ["DebugDisabledV1"] = "RandomAI debug disabled.",
+                ["DebugStatusV1"] = "RandomAI debug is {0}; admin chat broadcast {1}; damage filter {2}; per-NPC damage cooldown {3:F2}s.",
+                ["RerollSuccessV1"] = "Rerolled {0} (ID: {1}): speed {2:F2}x, health {3:F2}x, damage {4:F2}x, behavior {5}.",
+                ["RerollUsageV1"] = "Look at a supported NPC within 10 units and use /npc.reroll.",
+                ["RerollCombatV1"] = "That NPC has an active telemetry encounter; wait for it to disengage before forcing a numeric reroll.",
+                ["TelemetryStatusV3"] = "Telemetry is {0} ({1:F0}s inactivity timeout). Tracked NPCs: {2}; active encounters: {3}; prefab groups: {4}; recorded aptitude rolls: {5}; completed encounters: {6}.",
                 ["TelemetrySummaryHeaderV2"] = "RandomAI encounter telemetry summary ({0} prefab groups):",
-                ["TelemetrySummaryLineV3"] = "{0}: spawns {1}, encounters {2}, player-combat {3}, deaths {4} (player {5}, NPC {6}, environment {7}), escaped {8}, admin/censored {9}/{10}, mean TTK {11:F1}s, mean speed {12:F2}x, mean health {13:F2}x, damage in/out {14:F1}/{15:F1}",
+                ["TelemetrySummaryLineV4"] = "{0}: aptitude rolls {1}, encounters {2}, player-combat {3}, deaths {4} (player {5}, NPC {6}, environment {7}), escaped {8}, admin/censored {9}/{10}, mean TTK {11:F1}s, mean speed {12:F2}x, mean health {13:F2}x, damage in/out {14:F1}/{15:F1}",
                 ["TelemetryNoDataV1"] = "No telemetry data is available for '{0}'.",
                 ["TelemetrySavedV1"] = "RandomAI telemetry saved.",
                 ["TelemetryResetPromptV1"] = "Use 'npc.telemetry reset confirm' to clear all aggregate telemetry data.",
@@ -211,7 +268,7 @@ namespace Oxide.Plugins
                 ["TelemetryUsageV3"] = "Usage: npc.telemetry [status|summary [prefab]|matrix <prefab>|readiness [prefab] [target]|export|save|reset confirm]",
                 ["TelemetryMatrixUsageV1"] = "Usage: npc.telemetry matrix <prefab>",
                 ["TelemetryMatrixHeaderV1"] = "RandomAI speed x health matrix for {0} ({1} cells; showing {2}):",
-                ["TelemetryMatrixLineV1"] = "speed {0}x / health {1}x: spawns {2}, encounters {3}, player-combat {4}, deaths {5} (P/N/E {6}/{7}/{8}), escaped {9}, admin/censored {10}/{11}, mean TTK {12:F1}s, damage in/out {13:F1}/{14:F1}",
+                ["TelemetryMatrixLineV2"] = "speed {0}x / health {1}x: roll assignments {2}, encounters {3}, player-combat {4}, deaths {5} (P/N/E {6}/{7}/{8}), escaped {9}, admin/censored {10}/{11}, mean TTK {12:F1}s, damage in/out {13:F1}/{14:F1}",
                 ["TelemetryMatrixNoDataV1"] = "No speed x health performance cells are available for '{0}'.",
                 ["TelemetryReadinessHeaderV1"] = "RandomAI tuning readiness (target {0} player-combat encounters per prefab):",
                 ["TelemetryReadinessLineV2"] = "{0}: player-combat {1}/{2} ({3:F0}%), NPC deaths with player involvement {4}, NPC escapes with player involvement {5}, populated roll cells {6}.",
@@ -238,27 +295,6 @@ namespace Oxide.Plugins
             Log("Plugin initialized successfully.", "Verbose");
         }
 
-        private void OnServerInitialized()
-        {
-            timer.Once(0.25f, () =>
-            {
-                foreach (BaseEntity entity in BaseNetworkable.serverEntities.OfType<BaseEntity>().ToList())
-                {
-                    TryApplyModifiers(entity);
-                }
-            });
-        }
-
-        private void OnEntitySpawned(BaseEntity entity)
-        {
-            if (entity == null || entity.net == null)
-            {
-                return;
-            }
-
-            timer.Once(0.1f, () => TryApplyModifiers(entity));
-        }
-
         private void OnEntityKill(BaseCombatEntity entity)
         {
             if (entity == null || entity.net == null)
@@ -268,6 +304,7 @@ namespace Oxide.Plugins
 
             NetworkableId id = entity.net.ID;
             bool administrative = administrativeRemovals.Remove(id);
+            lastDebugDamageAt.Remove(id);
             if (activeTelemetry.ContainsKey(id))
             {
                 EndTelemetryTracking(id, administrative ? "administrative" : "censored", null);
@@ -293,9 +330,34 @@ namespace Oxide.Plugins
 
         private void OnEntityTakeDamage(BaseCombatEntity entity, HitInfo info)
         {
-            if (configData == null || !configData.TelemetryEnabled || info == null)
+            if (configData == null || info == null)
             {
                 return;
+            }
+
+            BaseEntity attacker = info.Initiator as BaseEntity;
+            BasePlayer attackingPlayer = attacker as BasePlayer;
+            BasePlayer victimPlayer = entity as BasePlayer;
+            bool attackerIsPlayer = attackingPlayer != null && !attackingPlayer.IsNpc;
+            bool victimIsPlayer = victimPlayer != null && !victimPlayer.IsNpc;
+
+            if (attackerIsPlayer)
+            {
+                ActivateForPlayerInteraction(entity, attacker);
+            }
+
+            if (victimIsPlayer)
+            {
+                ActivateForPlayerInteraction(attacker, entity);
+            }
+
+            NpcModifiers outgoingModifiers;
+            if (attacker != null && attacker.net != null
+                && npcModifiers.TryGetValue(attacker.net.ID, out outgoingModifiers)
+                && IsFinitePositive(outgoingModifiers.DamageMultiplier)
+                && !Mathf.Approximately(outgoingModifiers.DamageMultiplier, 1f))
+            {
+                info.damageTypes.ScaleAll(outgoingModifiers.DamageMultiplier);
             }
 
             float damage = info.damageTypes.Total();
@@ -312,9 +374,17 @@ namespace Oxide.Plugins
                 return;
             }
 
-            BaseEntity attacker = info.Initiator as BaseEntity;
-            BasePlayer attackingPlayer = attacker as BasePlayer;
-            bool attackerIsPlayer = attackingPlayer != null && !attackingPlayer.IsNpc;
+            TryDebugDamage(entity, info, effectiveDamage);
+            TryHandleBehaviorDecision(entity, attacker);
+            if (attacker != entity)
+            {
+                TryHandleBehaviorDecision(attacker, entity);
+            }
+
+            if (!configData.TelemetryEnabled)
+            {
+                return;
+            }
 
             TelemetryEncounter victimEncounter;
             if (entity != null && entity.net != null && activeTelemetry.TryGetValue(entity.net.ID, out victimEncounter))
@@ -324,14 +394,620 @@ namespace Oxide.Plugins
                 victimEncounter.DamageReceived += effectiveDamage;
             }
 
-            BasePlayer victimPlayer = entity as BasePlayer;
-            bool victimIsPlayer = victimPlayer != null && !victimPlayer.IsNpc;
             TelemetryEncounter attackerEncounter;
             if (attacker != null && attacker.net != null && activeTelemetry.TryGetValue(attacker.net.ID, out attackerEncounter))
             {
                 MarkTelemetryCombat(attackerEncounter);
                 attackerEncounter.PlayerInvolved |= victimIsPlayer;
                 attackerEncounter.DamageDealt += effectiveDamage;
+            }
+        }
+
+        private void TryDebugDamage(BaseCombatEntity victim, HitInfo info, float reportedDamage)
+        {
+            if (configData == null || !configData.DebugMode || info == null)
+            {
+                return;
+            }
+
+            BaseEntity attacker = info.Initiator as BaseEntity;
+            NpcModifiers victimModifiers = null;
+            NpcModifiers attackerModifiers = null;
+            bool victimIsTracked = victim != null
+                && victim.net != null
+                && npcModifiers.TryGetValue(victim.net.ID, out victimModifiers);
+            bool attackerIsTracked = attacker != null
+                && attacker.net != null
+                && npcModifiers.TryGetValue(attacker.net.ID, out attackerModifiers);
+            if (!victimIsTracked && !attackerIsTracked)
+            {
+                return;
+            }
+
+            BasePlayer victimPlayer = victim as BasePlayer;
+            BasePlayer attackingPlayer = attacker as BasePlayer;
+            bool playerInvolved = (victimPlayer != null && !victimPlayer.IsNpc)
+                || (attackingPlayer != null && !attackingPlayer.IsNpc);
+            if (configData.DebugPlayerCombatOnly && !playerInvolved)
+            {
+                return;
+            }
+
+            BaseEntity trackedNpc = victimIsTracked ? victim : attacker;
+            NpcModifiers modifiers = victimIsTracked ? victimModifiers : attackerModifiers;
+            NetworkableId trackedId = trackedNpc.net.ID;
+            float now = Time.realtimeSinceStartup;
+            float lastAt;
+            if (lastDebugDamageAt.TryGetValue(trackedId, out lastAt)
+                && now - lastAt < configData.DebugDamageCooldownSeconds)
+            {
+                return;
+            }
+
+            lastDebugDamageAt[trackedId] = now;
+            float healthBefore = victim == null ? 0f : Mathf.Max(0f, victim.Health());
+            float maxHealth = victim == null ? 0f : Mathf.Max(0f, victim._maxHealth);
+            string npcName = NormalizePrefabName(trackedNpc.ShortPrefabName);
+            string attackerLabel = GetDebugEntityLabel(attacker);
+            string victimLabel = GetDebugEntityLabel(victim);
+            string direction = victimIsTracked ? "incoming" : "outgoing";
+
+            timer.Once(0f, () =>
+            {
+                if (configData == null || !configData.DebugMode)
+                {
+                    return;
+                }
+
+                float healthAfter = victim == null || victim.IsDestroyed
+                    ? 0f
+                    : Mathf.Max(0f, victim.Health());
+                float actualHealthLoss = Mathf.Max(0f, healthBefore - healthAfter);
+                DebugTrace(
+                    $"DAMAGE {npcName} (ID: {trackedId}) {direction}: {attackerLabel} -> {victimLabel}; "
+                    + $"reported {reportedDamage:F1}, health loss {actualHealthLoss:F1}, victim health {healthBefore:F1}->{healthAfter:F1}/{maxHealth:F1}; "
+                    + $"NPC roll speed {modifiers.SpeedMultiplier:F2}x, health {modifiers.HealthMultiplier:F2}x, damage {modifiers.DamageMultiplier:F2}x; "
+                    + $"behavior {modifiers.BehaviorDisposition} via {modifiers.BehaviorAdapter}.");
+            });
+        }
+
+        private void ActivateForPlayerInteraction(BaseEntity npcEntity, BaseEntity combatTarget)
+        {
+            if (npcEntity == null || npcEntity.IsDestroyed || npcEntity.net == null || configData == null)
+            {
+                return;
+            }
+
+            TryApplyModifiers(npcEntity);
+
+            NpcModifiers modifiers;
+            if (!npcModifiers.TryGetValue(npcEntity.net.ID, out modifiers)
+                || modifiers == null
+                || !configData.AptitudeRerollEnabled)
+            {
+                return;
+            }
+
+            float now = Time.realtimeSinceStartup;
+            if (modifiers.NextAptitudeCheckAt <= 0f)
+            {
+                ScheduleNextAptitudeCheck(modifiers, true);
+                return;
+            }
+
+            if (now < modifiers.NextAptitudeCheckAt)
+            {
+                return;
+            }
+
+            ScheduleNextAptitudeCheck(modifiers, false);
+            if (UnityEngine.Random.value > configData.AptitudeRerollChance)
+            {
+                return;
+            }
+
+            string previousBehavior = modifiers.BehaviorDisposition;
+            modifiers.BehaviorDisposition = RollBehaviorDisposition();
+            ApplyBehaviorDisposition(npcEntity, modifiers, combatTarget, "player interaction");
+
+            if (now - modifiers.LastCombatAt < configData.AptitudeCombatCooldownSeconds
+                || IsNpcInActiveTelemetryCombat(npcEntity.net.ID))
+            {
+                DebugTrace(
+                    $"BEHAVIOR {NormalizePrefabName(npcEntity.ShortPrefabName)} (ID: {npcEntity.net.ID}) interaction {previousBehavior}->{modifiers.BehaviorDisposition}; "
+                    + "numeric aptitude reroll deferred until a later out-of-combat interaction.");
+                return;
+            }
+
+            RerollNumericAptitudes(npcEntity, modifiers, "player interaction");
+        }
+
+        private void ScheduleNextAptitudeCheck(NpcModifiers modifiers, bool initial)
+        {
+            if (modifiers == null || configData == null)
+            {
+                return;
+            }
+
+            float interval = configData.AptitudeCheckIntervalSeconds;
+            float jitter = initial
+                ? UnityEngine.Random.Range(0.25f, 1f)
+                : UnityEngine.Random.Range(0.9f, 1.1f);
+            modifiers.NextAptitudeCheckAt = Time.realtimeSinceStartup + interval * jitter;
+        }
+
+        private void TryHandleBehaviorDecision(BaseEntity npcEntity, BaseEntity combatTarget)
+        {
+            if (npcEntity == null || npcEntity.net == null || configData == null)
+            {
+                return;
+            }
+
+            BaseCombatEntity npcCombatEntity = npcEntity as BaseCombatEntity;
+            if (npcCombatEntity == null || npcCombatEntity.IsDead() || npcCombatEntity.Health() <= 0f)
+            {
+                return;
+            }
+
+            NpcModifiers modifiers;
+            if (!npcModifiers.TryGetValue(npcEntity.net.ID, out modifiers) || modifiers == null)
+            {
+                return;
+            }
+
+            float now = Time.realtimeSinceStartup;
+            modifiers.LastCombatAt = now;
+            if (IsUsableCombatTarget(combatTarget) && combatTarget != npcEntity)
+            {
+                modifiers.LastCombatTarget = combatTarget;
+            }
+
+            if (now - modifiers.LastBehaviorDecisionAt < configData.BehaviorDecisionCooldownSeconds)
+            {
+                return;
+            }
+
+            if (string.Equals(modifiers.BehaviorDisposition, BehaviorFightToDeath, StringComparison.Ordinal)
+                && IsBehaviorState(npcEntity, BehaviorFlee))
+            {
+                modifiers.LastBehaviorDecisionAt = now;
+                ApplyBehaviorDisposition(npcEntity, modifiers, modifiers.LastCombatTarget, "low-health flee override");
+                return;
+            }
+
+            if (UnityEngine.Random.value > configData.BehaviorDecisionChanceOnDamage)
+            {
+                return;
+            }
+
+            modifiers.LastBehaviorDecisionAt = now;
+            string previousBehavior = modifiers.BehaviorDisposition;
+            modifiers.BehaviorDisposition = RollBehaviorDisposition();
+            ApplyBehaviorDisposition(npcEntity, modifiers, modifiers.LastCombatTarget, "combat decision");
+            DebugTrace(
+                $"BEHAVIOR {NormalizePrefabName(npcEntity.ShortPrefabName)} (ID: {npcEntity.net.ID}) combat {previousBehavior}->{modifiers.BehaviorDisposition} "
+                + $"via {modifiers.BehaviorAdapter}; health {((npcEntity as BaseCombatEntity)?.Health() ?? 0f):F1}.");
+        }
+
+        private string RollBehaviorDisposition()
+        {
+            float roll = UnityEngine.Random.value;
+            if (roll < configData.BehaviorFleeChance)
+            {
+                return BehaviorFlee;
+            }
+
+            roll -= configData.BehaviorFleeChance;
+            if (roll < configData.BehaviorAttackChance)
+            {
+                return BehaviorAttack;
+            }
+
+            roll -= configData.BehaviorAttackChance;
+            if (roll < configData.BehaviorFightToDeathChance)
+            {
+                return BehaviorFightToDeath;
+            }
+
+            return BehaviorNeutral;
+        }
+
+        private bool RerollNumericAptitudes(BaseEntity entity, NpcModifiers modifiers, string reason)
+        {
+            if (entity == null || entity.IsDestroyed || entity.net == null || modifiers == null || configData == null)
+            {
+                return false;
+            }
+
+            BaseCombatEntity combatEntity = entity as BaseCombatEntity;
+            if (combatEntity == null || combatEntity.IsDead() || IsNpcInActiveTelemetryCombat(entity.net.ID))
+            {
+                return false;
+            }
+
+            NpcSettings settings;
+            string configKey;
+            if (!TryResolveSettings(NormalizePrefabName(entity.ShortPrefabName), out settings, out configKey))
+            {
+                return false;
+            }
+
+            float oldSpeed = modifiers.SpeedMultiplier;
+            float oldHealth = modifiers.HealthMultiplier;
+            float oldDamage = modifiers.DamageMultiplier;
+            float newSpeed = UnityEngine.Random.Range(settings.MinSpeedMultiplier, settings.MaxSpeedMultiplier);
+            float newHealth = UnityEngine.Random.Range(settings.MinHealthMultiplier, settings.MaxHealthMultiplier);
+            float newDamage = UnityEngine.Random.Range(settings.MinDamageMultiplier, settings.MaxDamageMultiplier);
+
+            if (!ApplySpeedMultiplier(entity, modifiers, newSpeed))
+            {
+                newSpeed = 1f;
+            }
+
+            float currentMaxHealth = combatEntity._maxHealth;
+            float healthRatio = currentMaxHealth > 0f
+                ? Mathf.Clamp01(combatEntity.Health() / currentMaxHealth)
+                : 1f;
+            float newMaxHealth = modifiers.OriginalMaxHealth * newHealth;
+            combatEntity.SetMaxHealth(newMaxHealth);
+            combatEntity.SetHealth(newMaxHealth * healthRatio);
+            combatEntity.SendNetworkUpdate();
+
+            modifiers.SpeedMultiplier = newSpeed;
+            modifiers.HealthMultiplier = newHealth;
+            modifiers.DamageMultiplier = newDamage;
+            modifiers.AptitudeRerolls++;
+            RecordTelemetryAptitudeRoll(entity, modifiers);
+
+            DebugTrace(
+                $"REROLL {NormalizePrefabName(entity.ShortPrefabName)} (ID: {entity.net.ID}, {reason}, config: {configKey}, #{modifiers.AptitudeRerolls}): "
+                + $"speed {oldSpeed:F2}->{newSpeed:F2}x, health {oldHealth:F2}->{newHealth:F2}x ({combatEntity.Health():F1}/{newMaxHealth:F1}), "
+                + $"damage {oldDamage:F2}->{newDamage:F2}x, behavior {modifiers.BehaviorDisposition} via {modifiers.BehaviorAdapter}.");
+            return true;
+        }
+
+        private bool ApplySpeedMultiplier(BaseEntity entity, NpcModifiers modifiers, float multiplier)
+        {
+            if (entity == null || modifiers == null || !IsFinitePositive(multiplier) || modifiers.SpeedAdapter == "none")
+            {
+                return false;
+            }
+
+            if (modifiers.SpeedAdapter == "BaseNavigator")
+            {
+                BaseNavigator navigator = entity.GetComponent<BaseNavigator>();
+                float originalSpeed;
+                if (navigator == null || !modifiers.OriginalSpeedValues.TryGetValue("Speed", out originalSpeed))
+                {
+                    return false;
+                }
+
+                navigator.Speed = originalSpeed * multiplier;
+                return true;
+            }
+
+            object component = modifiers.SpeedAdapter == "SimpleShark"
+                ? entity
+                : FindComponentByTypeName(entity, modifiers.SpeedAdapter);
+            if (component == null)
+            {
+                return false;
+            }
+
+            int updated = 0;
+            Type componentType = component.GetType();
+            foreach (KeyValuePair<string, float> pair in modifiers.OriginalSpeedValues)
+            {
+                FieldInfo field = componentType.GetField(pair.Key, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                if (field != null && field.FieldType == typeof(float))
+                {
+                    field.SetValue(component, pair.Value * multiplier);
+                    updated++;
+                }
+            }
+
+            return updated > 0;
+        }
+
+        private bool ApplyBehaviorDisposition(BaseEntity entity, NpcModifiers modifiers, BaseEntity target, string reason)
+        {
+            if (entity == null || entity.IsDestroyed || modifiers == null)
+            {
+                return false;
+            }
+
+            ApplyFightToDeathOverrides(entity, modifiers);
+            string disposition = modifiers.BehaviorDisposition;
+            bool stopFlee = string.Equals(disposition, BehaviorNeutral, StringComparison.Ordinal);
+            if (stopFlee && !IsBehaviorState(entity, BehaviorFlee))
+            {
+                return false;
+            }
+
+            if (!stopFlee && !IsUsableCombatTarget(target))
+            {
+                return false;
+            }
+
+            string adapter;
+            if (TrySwitchLegacyBehavior(entity, disposition, target, out adapter)
+                || TrySwitchGen2Behavior(entity, disposition, target, out adapter))
+            {
+                modifiers.BehaviorAdapter = adapter;
+                DebugTrace(
+                    $"STATE {NormalizePrefabName(entity.ShortPrefabName)} (ID: {entity.net.ID}) -> {disposition} via {adapter} ({reason}).");
+                return true;
+            }
+
+            modifiers.BehaviorAdapter = "unsupported";
+            return false;
+        }
+
+        private bool TrySwitchLegacyBehavior(BaseEntity entity, string disposition, BaseEntity target, out string adapter)
+        {
+            adapter = "none";
+            BaseAIBrain brain = entity.GetComponent<BaseAIBrain>();
+            if (brain == null)
+            {
+                return false;
+            }
+
+            BaseNpc baseNpc = entity as BaseNpc;
+            if (baseNpc != null && IsUsableCombatTarget(target))
+            {
+                baseNpc.AttackTarget = target;
+            }
+
+            AIState[] desiredStates;
+            if (string.Equals(disposition, BehaviorFlee, StringComparison.Ordinal))
+            {
+                desiredStates = new[] { AIState.Flee };
+            }
+            else if (string.Equals(disposition, BehaviorNeutral, StringComparison.Ordinal))
+            {
+                desiredStates = new[] { AIState.Roam, AIState.Idle };
+            }
+            else
+            {
+                desiredStates = new[] { AIState.Attack, AIState.Combat, AIState.Chase };
+            }
+
+            foreach (AIState state in desiredStates)
+            {
+                if (brain.HasState(state) && brain.SwitchToState(state, 0))
+                {
+                    adapter = $"legacy:{state}";
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private bool TrySwitchGen2Behavior(BaseEntity entity, string disposition, BaseEntity target, out string adapter)
+        {
+            adapter = "none";
+            Component fsm = FindComponentByBaseTypeName(entity, "FSMComponent");
+            if (fsm == null)
+            {
+                return false;
+            }
+
+            string[] stateFieldNames;
+            if (string.Equals(disposition, BehaviorFlee, StringComparison.Ordinal))
+            {
+                stateFieldNames = new[] { "flee", "permaFlee", "goHide" };
+            }
+            else if (string.Equals(disposition, BehaviorNeutral, StringComparison.Ordinal))
+            {
+                stateFieldNames = new[] { "roam", "idle", "patrol", "randomIdle", "search" };
+            }
+            else
+            {
+                stateFieldNames = new[] { "attack", "staticAttack", "swimAttack", "dogFight", "chase", "charge", "approach" };
+            }
+
+            try
+            {
+                Type fsmType = fsm.GetType();
+                FieldInfo stateField = stateFieldNames
+                    .Select(name => fsmType.GetField(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                    .FirstOrDefault(field => field != null && field.GetValue(fsm) != null);
+                if (stateField == null)
+                {
+                    return false;
+                }
+
+                object state = stateField.GetValue(fsm);
+                MethodInfo setState = FindInstanceMethod(fsmType, "SetState", 2);
+                if (setState == null)
+                {
+                    return false;
+                }
+
+                ParameterInfo[] parameters = setState.GetParameters();
+                object payload = Activator.CreateInstance(parameters[1].ParameterType);
+                FieldInfo entityField = parameters[1].ParameterType.GetField("entity", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                if (entityField != null && IsUsableCombatTarget(target))
+                {
+                    entityField.SetValue(payload, target);
+                }
+
+                setState.Invoke(fsm, new[] { state, payload });
+                adapter = $"gen2:{stateField.Name}";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                string warningKey = $"{entity.GetType().FullName}|{disposition}|{ex.GetType().Name}";
+                if (behaviorAdapterWarnings.Add(warningKey))
+                {
+                    Log($"Gen2 behavior adapter failed for {entity.ShortPrefabName} ({disposition}): {ex.GetBaseException().Message}", "Warning");
+                }
+
+                return false;
+            }
+        }
+
+        private bool IsBehaviorState(BaseEntity entity, string stateFragment)
+        {
+            if (entity == null)
+            {
+                return false;
+            }
+
+            BaseAIBrain brain = entity.GetComponent<BaseAIBrain>();
+            if (brain != null && brain.CurrentState != null)
+            {
+                return brain.CurrentState.StateType.ToString().IndexOf(stateFragment, StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+
+            Component fsm = FindComponentByBaseTypeName(entity, "FSMComponent");
+            if (fsm == null)
+            {
+                return false;
+            }
+
+            PropertyInfo currentStateProperty = fsm.GetType().GetProperty("CurrentState", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            object currentState = currentStateProperty == null ? null : currentStateProperty.GetValue(fsm, null);
+            if (currentState == null)
+            {
+                return false;
+            }
+
+            return currentState.GetType().Name.IndexOf(stateFragment, StringComparison.OrdinalIgnoreCase) >= 0
+                || currentState.ToString().IndexOf(stateFragment, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private Component FindComponentByBaseTypeName(BaseEntity entity, string typeName)
+        {
+            if (entity == null)
+            {
+                return null;
+            }
+
+            foreach (Component component in entity.GetComponents<Component>())
+            {
+                Type type = component == null ? null : component.GetType();
+                while (type != null)
+                {
+                    if (string.Equals(type.Name, typeName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return component;
+                    }
+
+                    type = type.BaseType;
+                }
+            }
+
+            return null;
+        }
+
+        private MethodInfo FindInstanceMethod(Type type, string name, int parameterCount)
+        {
+            while (type != null)
+            {
+                MethodInfo method = type.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly)
+                    .FirstOrDefault(candidate => candidate.Name == name && candidate.GetParameters().Length == parameterCount);
+                if (method != null)
+                {
+                    return method;
+                }
+
+                type = type.BaseType;
+            }
+
+            return null;
+        }
+
+        private FieldInfo FindInstanceField(Type type, string name)
+        {
+            while (type != null)
+            {
+                FieldInfo field = type.GetField(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                if (field != null)
+                {
+                    return field;
+                }
+
+                type = type.BaseType;
+            }
+
+            return null;
+        }
+
+        private bool IsUsableCombatTarget(BaseEntity target)
+        {
+            BaseCombatEntity combatTarget = target as BaseCombatEntity;
+            return combatTarget != null && !combatTarget.IsDestroyed && !combatTarget.IsDead();
+        }
+
+        private bool IsNpcInActiveTelemetryCombat(NetworkableId id)
+        {
+            TelemetryEncounter encounter;
+            return activeTelemetry.TryGetValue(id, out encounter) && encounter != null && encounter.InCombat;
+        }
+
+        private void CaptureBehaviorBaselines(BaseEntity entity, NpcModifiers modifiers)
+        {
+            if (entity == null || modifiers == null)
+            {
+                return;
+            }
+
+            FieldInfo fleeThreshold = FindInstanceField(entity.GetType(), "fleeHealthThresholdPercentage");
+            if (fleeThreshold != null && fleeThreshold.FieldType == typeof(float))
+            {
+                modifiers.HasOriginalFleeHealthThreshold = true;
+                modifiers.OriginalFleeHealthThreshold = (float)fleeThreshold.GetValue(entity);
+            }
+
+            BaseNavigator navigator = entity.GetComponent<BaseNavigator>();
+            if (navigator != null)
+            {
+                modifiers.HasOriginalLowHealthSpeedSettings = true;
+                modifiers.OriginalLowHealthSpeedTriggerFraction = navigator.LowHealthSpeedReductionTriggerFraction;
+                modifiers.OriginalLowHealthMaxSpeedFraction = navigator.LowHealthMaxSpeedFraction;
+            }
+        }
+
+        private void ApplyFightToDeathOverrides(BaseEntity entity, NpcModifiers modifiers)
+        {
+            bool enabled = string.Equals(modifiers.BehaviorDisposition, BehaviorFightToDeath, StringComparison.Ordinal);
+            FieldInfo fleeThreshold = FindInstanceField(entity.GetType(), "fleeHealthThresholdPercentage");
+            if (modifiers.HasOriginalFleeHealthThreshold && fleeThreshold != null && fleeThreshold.FieldType == typeof(float))
+            {
+                fleeThreshold.SetValue(entity, enabled ? 0f : modifiers.OriginalFleeHealthThreshold);
+            }
+
+            BaseNavigator navigator = entity.GetComponent<BaseNavigator>();
+            if (modifiers.HasOriginalLowHealthSpeedSettings && navigator != null)
+            {
+                navigator.LowHealthSpeedReductionTriggerFraction = enabled
+                    ? 0f
+                    : modifiers.OriginalLowHealthSpeedTriggerFraction;
+                navigator.LowHealthMaxSpeedFraction = modifiers.OriginalLowHealthMaxSpeedFraction;
+            }
+        }
+
+        private void RestoreBehaviorBaselines(BaseEntity entity, NpcModifiers modifiers)
+        {
+            if (entity == null || modifiers == null)
+            {
+                return;
+            }
+
+            FieldInfo fleeThreshold = FindInstanceField(entity.GetType(), "fleeHealthThresholdPercentage");
+            if (modifiers.HasOriginalFleeHealthThreshold && fleeThreshold != null && fleeThreshold.FieldType == typeof(float))
+            {
+                fleeThreshold.SetValue(entity, modifiers.OriginalFleeHealthThreshold);
+            }
+
+            BaseNavigator navigator = entity.GetComponent<BaseNavigator>();
+            if (modifiers.HasOriginalLowHealthSpeedSettings && navigator != null)
+            {
+                navigator.LowHealthSpeedReductionTriggerFraction = modifiers.OriginalLowHealthSpeedTriggerFraction;
+                navigator.LowHealthMaxSpeedFraction = modifiers.OriginalLowHealthMaxSpeedFraction;
             }
         }
 
@@ -374,6 +1050,7 @@ namespace Oxide.Plugins
                     continue;
                 }
 
+                RestoreBehaviorBaselines(entity, pair.Value);
                 RestoreSpeed(entity, pair.Value);
 
                 BaseCombatEntity combatEntity = entity as BaseCombatEntity;
@@ -437,6 +1114,8 @@ namespace Oxide.Plugins
             {
                 SpeedMultiplier = UnityEngine.Random.Range(settings.MinSpeedMultiplier, settings.MaxSpeedMultiplier),
                 HealthMultiplier = UnityEngine.Random.Range(settings.MinHealthMultiplier, settings.MaxHealthMultiplier),
+                DamageMultiplier = UnityEngine.Random.Range(settings.MinDamageMultiplier, settings.MaxDamageMultiplier),
+                BehaviorDisposition = RollBehaviorDisposition(),
                 OriginalMaxHealth = combatEntity._maxHealth
             };
 
@@ -455,10 +1134,18 @@ namespace Oxide.Plugins
             combatEntity.SetHealth(newMaxHealth * originalHealthRatio);
             combatEntity.SendNetworkUpdate();
 
+            CaptureBehaviorBaselines(entity, modifiers);
+            ApplyFightToDeathOverrides(entity, modifiers);
+            ScheduleNextAptitudeCheck(modifiers, true);
             npcModifiers[entity.net.ID] = modifiers;
             StartTelemetry(entity, modifiers);
 
-            Log($"NPC {shortName} (config: {configKey}, ID: {entity.net.ID}) assigned speed {modifiers.SpeedMultiplier:F2} via {modifiers.SpeedAdapter}, health {modifiers.HealthMultiplier:F2}.", "Verbose");
+            Log($"NPC {shortName} (config: {configKey}, ID: {entity.net.ID}) activated with speed {modifiers.SpeedMultiplier:F2} via {modifiers.SpeedAdapter}, health {modifiers.HealthMultiplier:F2}, damage {modifiers.DamageMultiplier:F2}, behavior {modifiers.BehaviorDisposition}.", "Verbose");
+            DebugTrace(
+                $"ACTIVATE {shortName} (ID: {entity.net.ID}, config: {configKey}): "
+                + $"speed {modifiers.OriginalPrimarySpeed:F2}->{GetAppliedPrimarySpeed(modifiers):F2} via {modifiers.SpeedAdapter} ({modifiers.SpeedMultiplier:F2}x); "
+                + $"health {modifiers.OriginalMaxHealth:F1}->{newMaxHealth:F1} ({modifiers.HealthMultiplier:F2}x), current {combatEntity.Health():F1}; "
+                + $"damage {modifiers.DamageMultiplier:F2}x; behavior {modifiers.BehaviorDisposition}.");
         }
 
         private bool TryApplySpeed(BaseEntity entity, NpcModifiers modifiers)
@@ -486,6 +1173,14 @@ namespace Oxide.Plugins
             {
                 modifiers.SpeedAdapter = "SimpleShark";
                 modifiers.OriginalPrimarySpeed = GetPrimarySpeed(modifiers.OriginalSpeedValues, "maxSpeed", "minSpeed", "currentSpeed");
+                return true;
+            }
+
+            Component snakeHazard = FindComponentByTypeName(entity, "SnakeHazard");
+            if (snakeHazard != null && CaptureAndScaleFields(snakeHazard, SnakeSpeedFields, modifiers))
+            {
+                modifiers.SpeedAdapter = "SnakeHazard";
+                modifiers.OriginalPrimarySpeed = GetPrimarySpeed(modifiers.OriginalSpeedValues, "SlitherSpeed");
                 return true;
             }
 
@@ -578,6 +1273,13 @@ namespace Oxide.Plugins
             }
 
             return values.Count > 0 ? values.First().Value : 0f;
+        }
+
+        private float GetAppliedPrimarySpeed(NpcModifiers modifiers)
+        {
+            return modifiers == null || !IsFinitePositive(modifiers.OriginalPrimarySpeed)
+                ? 0f
+                : modifiers.OriginalPrimarySpeed * modifiers.SpeedMultiplier;
         }
 
         private void LoadTelemetryData()
@@ -770,6 +1472,38 @@ namespace Oxide.Plugins
                 SpeedBucket = speedBucket,
                 HealthBucket = healthBucket
             };
+        }
+
+        private void RecordTelemetryAptitudeRoll(BaseEntity entity, NpcModifiers modifiers)
+        {
+            if (configData == null || !configData.TelemetryEnabled || telemetryData == null
+                || entity == null || entity.net == null || modifiers == null)
+            {
+                return;
+            }
+
+            TelemetryEncounter encounter;
+            if (!activeTelemetry.TryGetValue(entity.net.ID, out encounter) || encounter == null || encounter.InCombat)
+            {
+                return;
+            }
+
+            string prefabName = NormalizePrefabName(entity.ShortPrefabName);
+            string speedBucket = GetMultiplierBucket(modifiers.SpeedMultiplier);
+            string healthBucket = GetMultiplierBucket(modifiers.HealthMultiplier);
+            TelemetryAggregate aggregate = GetTelemetryAggregate(prefabName);
+            aggregate.Spawns++;
+            aggregate.SumSpeedMultiplier += modifiers.SpeedMultiplier;
+            aggregate.SumSpeedMultiplierSquared += modifiers.SpeedMultiplier * modifiers.SpeedMultiplier;
+            aggregate.SumHealthMultiplier += modifiers.HealthMultiplier;
+            aggregate.SumHealthMultiplierSquared += modifiers.HealthMultiplier * modifiers.HealthMultiplier;
+            IncrementBucket(aggregate.SpeedBuckets, speedBucket);
+            IncrementBucket(aggregate.HealthBuckets, healthBucket);
+            GetTelemetryPerformanceCell(aggregate, speedBucket, healthBucket).Spawns++;
+
+            encounter.PrefabName = prefabName;
+            encounter.SpeedBucket = speedBucket;
+            encounter.HealthBucket = healthBucket;
         }
 
         private void StartTelemetryForTrackedEntities()
@@ -1151,6 +1885,10 @@ namespace Oxide.Plugins
             {
                 yield return "shark";
             }
+            else if (shortName.Equals("snake.entity", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return "snake";
+            }
             else if (shortName.Equals("npc_tunneldweller", StringComparison.OrdinalIgnoreCase)
                      || shortName.Equals("npc_tunneldwellerspawned", StringComparison.OrdinalIgnoreCase))
             {
@@ -1275,6 +2013,72 @@ namespace Oxide.Plugins
                 changed = true;
             }
 
+            if (!IsFinitePositive(configData.DebugDamageCooldownSeconds)
+                || configData.DebugDamageCooldownSeconds < 0.1f
+                || configData.DebugDamageCooldownSeconds > 10f)
+            {
+                configData.DebugDamageCooldownSeconds = DefaultDebugDamageCooldownSeconds;
+                PrintWarning("DebugDamageCooldownSeconds must be between 0.1 and 10 seconds; reset to 0.5 seconds.");
+                changed = true;
+            }
+
+            if (!IsFinitePositive(configData.AptitudeCheckIntervalSeconds)
+                || configData.AptitudeCheckIntervalSeconds < 5f
+                || configData.AptitudeCheckIntervalSeconds > 600f)
+            {
+                configData.AptitudeCheckIntervalSeconds = DefaultAptitudeCheckIntervalSeconds;
+                PrintWarning("AptitudeCheckIntervalSeconds must be between 5 and 600 seconds; reset to 60 seconds.");
+                changed = true;
+            }
+
+            if (!IsFiniteProbability(configData.AptitudeRerollChance))
+            {
+                configData.AptitudeRerollChance = DefaultAptitudeRerollChance;
+                PrintWarning("AptitudeRerollChance must be between 0 and 1; reset to 0.05.");
+                changed = true;
+            }
+
+            if (!IsFiniteNonNegative(configData.AptitudeCombatCooldownSeconds)
+                || configData.AptitudeCombatCooldownSeconds > 600f)
+            {
+                configData.AptitudeCombatCooldownSeconds = DefaultAptitudeCombatCooldownSeconds;
+                PrintWarning("AptitudeCombatCooldownSeconds must be between 0 and 600 seconds; reset to 15 seconds.");
+                changed = true;
+            }
+
+            if (!IsFiniteProbability(configData.BehaviorDecisionChanceOnDamage))
+            {
+                configData.BehaviorDecisionChanceOnDamage = DefaultBehaviorDecisionChanceOnDamage;
+                PrintWarning("BehaviorDecisionChanceOnDamage must be between 0 and 1; reset to 0.20.");
+                changed = true;
+            }
+
+            if (!IsFinitePositive(configData.BehaviorDecisionCooldownSeconds)
+                || configData.BehaviorDecisionCooldownSeconds < 0.1f
+                || configData.BehaviorDecisionCooldownSeconds > 60f)
+            {
+                configData.BehaviorDecisionCooldownSeconds = DefaultBehaviorDecisionCooldownSeconds;
+                PrintWarning("BehaviorDecisionCooldownSeconds must be between 0.1 and 60 seconds; reset to 6 seconds.");
+                changed = true;
+            }
+
+            float behaviorChanceTotal = configData.BehaviorFleeChance
+                + configData.BehaviorAttackChance
+                + configData.BehaviorFightToDeathChance;
+            if (!IsFiniteProbability(configData.BehaviorFleeChance)
+                || !IsFiniteProbability(configData.BehaviorAttackChance)
+                || !IsFiniteProbability(configData.BehaviorFightToDeathChance)
+                || float.IsNaN(behaviorChanceTotal)
+                || float.IsInfinity(behaviorChanceTotal)
+                || behaviorChanceTotal > 1f)
+            {
+                configData.BehaviorFleeChance = DefaultBehaviorFleeChance;
+                configData.BehaviorAttackChance = DefaultBehaviorAttackChance;
+                configData.BehaviorFightToDeathChance = DefaultBehaviorFightToDeathChance;
+                PrintWarning("Behavior disposition chances must each be between 0 and 1 and total no more than 1; reset to defaults.");
+                changed = true;
+            }
+
             if (configData.ConfigVersion != CurrentConfigVersion)
             {
                 configData.ConfigVersion = CurrentConfigVersion;
@@ -1295,9 +2099,21 @@ namespace Oxide.Plugins
             {
                 ConfigVersion = CurrentConfigVersion,
                 DebugMode = false,
+                DebugBroadcastToAdmins = true,
+                DebugPlayerCombatOnly = true,
+                DebugDamageCooldownSeconds = DefaultDebugDamageCooldownSeconds,
                 LogLevel = "Warning",
                 TelemetryEnabled = false,
                 TelemetryEncounterTimeoutSeconds = DefaultTelemetryEncounterTimeoutSeconds,
+                AptitudeRerollEnabled = true,
+                AptitudeCheckIntervalSeconds = DefaultAptitudeCheckIntervalSeconds,
+                AptitudeRerollChance = DefaultAptitudeRerollChance,
+                AptitudeCombatCooldownSeconds = DefaultAptitudeCombatCooldownSeconds,
+                BehaviorDecisionChanceOnDamage = DefaultBehaviorDecisionChanceOnDamage,
+                BehaviorDecisionCooldownSeconds = DefaultBehaviorDecisionCooldownSeconds,
+                BehaviorFleeChance = DefaultBehaviorFleeChance,
+                BehaviorAttackChance = DefaultBehaviorAttackChance,
+                BehaviorFightToDeathChance = DefaultBehaviorFightToDeathChance,
                 NpcMultipliers = new Dictionary<string, NpcSettings>
                 {
                     ["default"] = Settings(0.8f, 1.2f, 0.8f, 1.2f),
@@ -1314,9 +2130,11 @@ namespace Oxide.Plugins
                     ["boar"] = Settings(0.6f, 1.4f, 0.7f, 1.3f),
                     ["bear"] = Settings(0.4f, 1.2f, 0.9f, 1.4f),
                     ["polarbear"] = Settings(0.4f, 1.2f, 0.9f, 1.5f),
+                    ["chicken"] = Settings(0.7f, 1.5f, 0.8f, 1.2f),
                     ["wolf"] = Settings(0.8f, 2.2f, 0.8f, 1.3f),
                     ["stag"] = Settings(0.7f, 1.6f, 0.7f, 1.2f),
                     ["shark"] = Settings(0.6f, 2.0f, 0.9f, 1.4f),
+                    ["snake"] = Settings(0.75f, 1.5f, 0.8f, 1.25f),
                     ["crocodile"] = Settings(0.5f, 1.8f, 0.9f, 1.5f),
                     ["panther"] = Settings(0.7f, 2.5f, 0.8f, 1.3f),
                     ["tiger"] = Settings(0.7f, 2.6f, 0.8f, 1.4f)
@@ -1324,14 +2142,22 @@ namespace Oxide.Plugins
             };
         }
 
-        private NpcSettings Settings(float minSpeed, float maxSpeed, float minHealth, float maxHealth)
+        private NpcSettings Settings(
+            float minSpeed,
+            float maxSpeed,
+            float minHealth,
+            float maxHealth,
+            float minDamage = 0.8f,
+            float maxDamage = 1.2f)
         {
             return new NpcSettings
             {
                 MinSpeedMultiplier = minSpeed,
                 MaxSpeedMultiplier = maxSpeed,
                 MinHealthMultiplier = minHealth,
-                MaxHealthMultiplier = maxHealth
+                MaxHealthMultiplier = maxHealth,
+                MinDamageMultiplier = minDamage,
+                MaxDamageMultiplier = maxDamage
             };
         }
 
@@ -1341,7 +2167,9 @@ namespace Oxide.Plugins
                 settings.MinSpeedMultiplier,
                 settings.MaxSpeedMultiplier,
                 settings.MinHealthMultiplier,
-                settings.MaxHealthMultiplier);
+                settings.MaxHealthMultiplier,
+                settings.MinDamageMultiplier,
+                settings.MaxDamageMultiplier);
         }
 
         private bool IsValidSettings(NpcSettings settings)
@@ -1351,15 +2179,29 @@ namespace Oxide.Plugins
                 && IsFinitePositive(settings.MaxSpeedMultiplier)
                 && IsFinitePositive(settings.MinHealthMultiplier)
                 && IsFinitePositive(settings.MaxHealthMultiplier)
+                && IsFinitePositive(settings.MinDamageMultiplier)
+                && IsFinitePositive(settings.MaxDamageMultiplier)
                 && settings.MaxSpeedMultiplier >= settings.MinSpeedMultiplier
                 && settings.MaxHealthMultiplier >= settings.MinHealthMultiplier
+                && settings.MaxDamageMultiplier >= settings.MinDamageMultiplier
                 && settings.MaxSpeedMultiplier <= MaxAllowedSpeedMultiplier
-                && settings.MaxHealthMultiplier <= MaxAllowedHealthMultiplier;
+                && settings.MaxHealthMultiplier <= MaxAllowedHealthMultiplier
+                && settings.MaxDamageMultiplier <= MaxAllowedDamageMultiplier;
         }
 
         private bool IsFinitePositive(float value)
         {
             return value > 0f && !float.IsNaN(value) && !float.IsInfinity(value);
+        }
+
+        private bool IsFiniteNonNegative(float value)
+        {
+            return value >= 0f && !float.IsNaN(value) && !float.IsInfinity(value);
+        }
+
+        private bool IsFiniteProbability(float value)
+        {
+            return IsFiniteNonNegative(value) && value <= 1f;
         }
 
         private string NormalizeLogLevel(string level)
@@ -1398,7 +2240,7 @@ namespace Oxide.Plugins
 
         private bool HasCommandPermission(BasePlayer player)
         {
-            return player == null || permission.UserHasPermission(player.UserIDString, AdminPermission);
+            return player == null || player.IsAdmin || permission.UserHasPermission(player.UserIDString, AdminPermission);
         }
 
         private string[] GetConsoleArgs(ConsoleSystem.Arg arg)
@@ -1409,6 +2251,61 @@ namespace Oxide.Plugins
             }
 
             return arg.Args.Select(value => value.ToString()).ToArray();
+        }
+
+        [ChatCommand("npc.debug")]
+        private void DebugChatCommand(BasePlayer player, string command, string[] args)
+        {
+            ExecuteDebugCommand(player, args);
+        }
+
+        [ConsoleCommand("npc.debug")]
+        private void DebugConsoleCommand(ConsoleSystem.Arg arg)
+        {
+            ExecuteDebugCommand(arg == null ? null : arg.Player(), GetConsoleArgs(arg));
+        }
+
+        private void ExecuteDebugCommand(BasePlayer player, string[] args)
+        {
+            if (!HasCommandPermission(player))
+            {
+                Reply(player, "NoPermission");
+                return;
+            }
+
+            string action = args.Length == 0 ? "status" : args[0].ToLowerInvariant();
+            if (action == "on")
+            {
+                configData.DebugMode = true;
+                lastDebugDamageAt.Clear();
+                Config.WriteObject(configData, true);
+                Reply(player, "DebugEnabledV1", configData.DebugBroadcastToAdmins ? " and authorized admin chat" : string.Empty);
+                DebugTrace("Debug mode enabled; use /npc.inspect while looking at an NPC for its live values.");
+                return;
+            }
+
+            if (action == "off")
+            {
+                configData.DebugMode = false;
+                lastDebugDamageAt.Clear();
+                Config.WriteObject(configData, true);
+                Reply(player, "DebugDisabledV1");
+                return;
+            }
+
+            if (action != "status")
+            {
+                Reply(player, "DebugUsageV1");
+                return;
+            }
+
+            Reply(
+                player,
+                "DebugStatusV1",
+                configData.DebugMode ? "enabled" : "disabled",
+                configData.DebugBroadcastToAdmins ? "enabled" : "disabled",
+                configData.DebugPlayerCombatOnly ? "player combat only" : "all NPC combat",
+                configData.DebugDamageCooldownSeconds);
         }
 
         [ChatCommand("npc.respawn"), Permission(AdminPermission)]
@@ -1496,13 +2393,15 @@ namespace Oxide.Plugins
                     foreach (KeyValuePair<string, NpcSettings> pair in configData.NpcMultipliers.OrderBy(pair => pair.Key))
                     {
                         message += Msg(
-                            "ConfigReloadedDetailsLine",
+                            "ConfigReloadedDetailsLineV2",
                             player == null ? null : player.UserIDString,
                             pair.Key,
                             pair.Value.MinSpeedMultiplier,
                             pair.Value.MaxSpeedMultiplier,
                             pair.Value.MinHealthMultiplier,
-                            pair.Value.MaxHealthMultiplier);
+                            pair.Value.MaxHealthMultiplier,
+                            pair.Value.MinDamageMultiplier,
+                            pair.Value.MaxDamageMultiplier);
                     }
                 }
 
@@ -1549,7 +2448,7 @@ namespace Oxide.Plugins
                 long completed = telemetryData.Npcs.Values.Sum(value => value == null ? 0L : value.CompletedSamples);
                 Reply(
                     player,
-                    "TelemetryStatusV2",
+                    "TelemetryStatusV3",
                     configData.TelemetryEnabled ? "enabled" : "disabled",
                     configData.TelemetryEncounterTimeoutSeconds,
                     activeTelemetry.Count,
@@ -1652,7 +2551,7 @@ namespace Oxide.Plugins
                 double meanSpeed = aggregate.Spawns > 0 ? aggregate.SumSpeedMultiplier / aggregate.Spawns : 0d;
                 double meanHealth = aggregate.Spawns > 0 ? aggregate.SumHealthMultiplier / aggregate.Spawns : 0d;
                 summary += "\n" + Msg(
-                    "TelemetrySummaryLineV3",
+                    "TelemetrySummaryLineV4",
                     userId,
                     pair.Key,
                     aggregate.Spawns,
@@ -1721,7 +2620,7 @@ namespace Oxide.Plugins
                     ? cell.TotalTimeToKillSeconds / cell.TimedDeaths
                     : 0d;
                 summary += "\n" + Msg(
-                    "TelemetryMatrixLineV1",
+                    "TelemetryMatrixLineV2",
                     userId,
                     cell.SpeedBucket,
                     cell.HealthBucket,
@@ -1827,7 +2726,63 @@ namespace Oxide.Plugins
             }
         }
 
-        [ChatCommand("npc.inspect"), Permission(AdminPermission)]
+        [ChatCommand("npc.reroll")]
+        private void RerollChatCommand(BasePlayer player, string command, string[] args)
+        {
+            if (player == null)
+            {
+                Puts(Msg("PlayerOnly", null));
+                return;
+            }
+
+            if (!HasCommandPermission(player))
+            {
+                Reply(player, "NoPermission");
+                return;
+            }
+
+            RaycastHit hit;
+            if (!Physics.Raycast(player.eyes.HeadRay(), out hit, 10f))
+            {
+                Reply(player, "RerollUsageV1");
+                return;
+            }
+
+            BaseEntity entity = hit.GetEntity() as BaseEntity;
+            TryApplyModifiers(entity);
+            NpcModifiers modifiers;
+            if (entity == null || entity.net == null || !npcModifiers.TryGetValue(entity.net.ID, out modifiers))
+            {
+                Reply(player, "NpcNotFound");
+                return;
+            }
+
+            if (IsNpcInActiveTelemetryCombat(entity.net.ID))
+            {
+                Reply(player, "RerollCombatV1");
+                return;
+            }
+
+            modifiers.BehaviorDisposition = RollBehaviorDisposition();
+            ApplyBehaviorDisposition(entity, modifiers, modifiers.LastCombatTarget, "admin reroll");
+            if (!RerollNumericAptitudes(entity, modifiers, "admin"))
+            {
+                Reply(player, "RerollCombatV1");
+                return;
+            }
+
+            Reply(
+                player,
+                "RerollSuccessV1",
+                entity.ShortPrefabName,
+                entity.net.ID,
+                modifiers.SpeedMultiplier,
+                modifiers.HealthMultiplier,
+                modifiers.DamageMultiplier,
+                modifiers.BehaviorDisposition);
+        }
+
+        [ChatCommand("npc.inspect")]
         private void InspectNpcCommand(BasePlayer player, string command, string[] args)
         {
             if (player == null)
@@ -1848,19 +2803,33 @@ namespace Oxide.Plugins
                 if (Physics.Raycast(player.eyes.HeadRay(), out hit, 10f))
                 {
                     BaseEntity entity = hit.GetEntity() as BaseEntity;
+                    TryApplyModifiers(entity);
                     NpcModifiers modifiers;
                     if (entity != null && entity.net != null && npcModifiers.TryGetValue(entity.net.ID, out modifiers))
                     {
+                        BaseCombatEntity combatEntity = entity as BaseCombatEntity;
+                        TelemetryEncounter encounter;
+                        bool hasEncounter = activeTelemetry.TryGetValue(entity.net.ID, out encounter);
                         Reply(
                             player,
-                            "NpcInspectInfoV2",
+                            "NpcInspectInfoV4",
                             entity.ShortPrefabName,
                             entity.net.ID,
                             modifiers.SpeedMultiplier,
                             modifiers.SpeedAdapter,
                             modifiers.OriginalPrimarySpeed,
+                            GetAppliedPrimarySpeed(modifiers),
                             modifiers.HealthMultiplier,
-                            modifiers.OriginalMaxHealth);
+                            combatEntity == null ? 0f : combatEntity.Health(),
+                            combatEntity == null ? 0f : combatEntity._maxHealth,
+                            modifiers.OriginalMaxHealth,
+                            modifiers.DamageMultiplier,
+                            modifiers.BehaviorDisposition,
+                            modifiers.BehaviorAdapter,
+                            modifiers.AptitudeRerolls,
+                            hasEncounter ? encounter.DamageReceived : 0d,
+                            hasEncounter ? encounter.DamageDealt : 0d,
+                            hasEncounter ? (encounter.PlayerInvolved ? "yes" : "no") : "not tracked");
                         return;
                     }
 
@@ -1875,6 +2844,45 @@ namespace Oxide.Plugins
             {
                 Reply(player, "InspectFailed", ex.Message);
                 Log($"Inspect command error: {ex}", "Error");
+            }
+        }
+
+        private string GetDebugEntityLabel(BaseEntity entity)
+        {
+            if (entity == null)
+            {
+                return "environment";
+            }
+
+            BasePlayer player = entity as BasePlayer;
+            if (player != null && !player.IsNpc)
+            {
+                return "player";
+            }
+
+            string shortName = NormalizePrefabName(entity.ShortPrefabName);
+            return entity.net == null ? shortName : $"{shortName}#{entity.net.ID}";
+        }
+
+        private void DebugTrace(string message)
+        {
+            if (configData == null || !configData.DebugMode)
+            {
+                return;
+            }
+
+            Puts($"[Debug] {message}");
+            if (!configData.DebugBroadcastToAdmins)
+            {
+                return;
+            }
+
+            foreach (BasePlayer player in BasePlayer.activePlayerList)
+            {
+                if (player != null && player.IsConnected && HasCommandPermission(player))
+                {
+                    SendReply(player, $"<color=#f2c94c>[RandomAI Debug]</color> {message}");
+                }
             }
         }
 

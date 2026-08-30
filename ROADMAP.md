@@ -20,6 +20,10 @@ The plugin now has a current-Rust compatibility foundation. The next work should
 - Completed in 1.10.0: exact speed-by-health roll attribution, player-combat-only sample counts, matrix inspection, readiness targets, and privacy-preserving telemetry schema 3 migration.
 - Completed in 1.10.1: deterministic aggregate and roll-cell CSV exports plus a reproducible staging collection protocol.
 - Completed in 1.10.2: an offline validator/analyzer with uncertainty intervals, migration-aware matrix coverage, readiness gating, deterministic regression tests, and unambiguous outcome labels.
+- Completed in 1.10.3: bounded live diagnostics for applied speed, live health, sampled damage, admin chat output, and richer targeted inspection.
+- Completed in 1.11.0: evolving speed/health/damage aptitudes, weighted combat dispositions, legacy and Gen2 state switching, low-health fight-to-the-death behavior, and targeted manual rerolls.
+- Completed in 1.11.1: explicit chicken support and a dedicated current-snake hazard movement adapter, with conservative family defaults.
+- Completed in 1.12.0: interaction-driven, one-at-a-time NPC activation and reroll evaluation with no ambient-world startup scan or aptitude sweep.
 - Enable telemetry on a staging server and collect at least 200 player-combat encounters per common NPC family and 50 per rare/boss family. Use `/npc.telemetry readiness 200` for common families and `/npc.telemetry readiness <prefab> 50` for rare families.
 - Define target difficulty bands for wildlife, ordinary scientists, heavy scientists, and aquatic threats.
 - Recenter the legacy ranges using median time-to-kill, escape rate, and damage received; review the aggressive wolf/panther/tiger speed caps first.
@@ -29,6 +33,8 @@ Exit criterion: no family has an unexplained extreme tail, and its median encoun
 
 ## Milestone 3 — better randomization
 
+- Completed in 1.11.0: probabilistic lifetime rerolls with staggered scheduling and combat-safe numeric changes.
+- Completed in 1.11.0: weighted neutral/flee/attack/fight-to-the-death dispositions that remain compatible with range-only configurations.
 - Replace independent uniform rolls with configurable distributions or named presets.
 - Add an optional encounter-budget mode that prevents speed and health from both rolling at their maximum.
 - Add weighted archetypes such as agile/fragile, standard, and slow/tank.
