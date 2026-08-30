@@ -9,12 +9,12 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Random AI", "Orffyrus", "1.12.0")]
-    [Description("Applies interaction-driven speed, health, damage, and combat-behavior variation to supported Rust scientist, animal, and wildlife-hazard NPCs, including current Gen2 AI controllers.")]
+    [Info("Random AI", "Orffyrus", "1.13.0")]
+    [Description("RandomAI: Apex Evolution adds interaction-driven aptitude variation and rare bosses that grow stronger by defeating animals, NPCs, and players.")]
     public class RandomAI : RustPlugin
     {
         private const string AdminPermission = "randomai.npc.admin";
-        private const int CurrentConfigVersion = 6;
+        private const int CurrentConfigVersion = 7;
         private const int CurrentTelemetryDataVersion = 3;
         private const string TelemetryDataFileName = "RandomAI_Telemetry";
         private const string TelemetrySummaryCsvFileName = "RandomAI_Telemetry_Summary.csv";
@@ -31,6 +31,10 @@ namespace Oxide.Plugins
         private const float DefaultBehaviorFleeChance = 0.2f;
         private const float DefaultBehaviorAttackChance = 0.45f;
         private const float DefaultBehaviorFightToDeathChance = 0.2f;
+        private const float DefaultBossChance = 0.07f;
+        private const float DefaultBossGrowthPerKill = 0.2f;
+        private const float DefaultBossMaxGrowthMultiplier = 2f;
+        private const float DefaultBossMaxAnimalScaleMultiplier = 1.5f;
         private const float BehaviorTargetMemorySeconds = 30f;
         private const float MaxAllowedSpeedMultiplier = 5f;
         private const float MaxAllowedHealthMultiplier = 10f;
@@ -106,6 +110,9 @@ namespace Oxide.Plugins
             public float SpeedMultiplier { get; set; } = 1f;
             public float HealthMultiplier { get; set; } = 1f;
             public float DamageMultiplier { get; set; } = 1f;
+            public float AptitudeSpeedMultiplier { get; set; } = 1f;
+            public float AptitudeHealthMultiplier { get; set; } = 1f;
+            public float AptitudeDamageMultiplier { get; set; } = 1f;
             public float OriginalMaxHealth { get; set; }
             public float OriginalPrimarySpeed { get; set; }
             public string SpeedAdapter { get; set; } = "none";
@@ -122,6 +129,13 @@ namespace Oxide.Plugins
             public float OriginalLowHealthSpeedTriggerFraction { get; set; }
             public float OriginalLowHealthMaxSpeedFraction { get; set; }
             public long AptitudeRerolls { get; set; }
+            public bool IsBoss { get; set; }
+            public long BossKills { get; set; }
+            public float BossGrowthMultiplier { get; set; } = 1f;
+            public bool BossScaleEligible { get; set; }
+            public Vector3 OriginalScale { get; set; } = Vector3.one;
+            public bool OriginalNetworkEntityScale { get; set; }
+            public bool PendingTelemetryAptitudeRoll { get; set; }
         }
 
         public class NpcSettings
@@ -153,6 +167,12 @@ namespace Oxide.Plugins
             public float BehaviorFleeChance { get; set; } = DefaultBehaviorFleeChance;
             public float BehaviorAttackChance { get; set; } = DefaultBehaviorAttackChance;
             public float BehaviorFightToDeathChance { get; set; } = DefaultBehaviorFightToDeathChance;
+            public bool BossesEnabled { get; set; } = true;
+            public float BossChance { get; set; } = DefaultBossChance;
+            public float BossGrowthPerKill { get; set; } = DefaultBossGrowthPerKill;
+            public float BossMaxGrowthMultiplier { get; set; } = DefaultBossMaxGrowthMultiplier;
+            public bool BossScaleAnimals { get; set; } = true;
+            public float BossMaxAnimalScaleMultiplier { get; set; } = DefaultBossMaxAnimalScaleMultiplier;
             public Dictionary<string, NpcSettings> NpcMultipliers { get; set; } = new Dictionary<string, NpcSettings>();
         }
 
@@ -216,6 +236,7 @@ namespace Oxide.Plugins
 
         private class TelemetryEncounter
         {
+            public NetworkableId EntityId { get; set; }
             public string PrefabName { get; set; }
             public string SpeedBucket { get; set; }
             public string HealthBucket { get; set; }
@@ -246,12 +267,12 @@ namespace Oxide.Plugins
                 ["ConfigReloadedDetailsHeader"] = "\nLoaded NPC Types:\n",
                 ["ConfigReloadedDetailsLineV2"] = "- {0}: Speed [{1:F2}-{2:F2}], Health [{3:F2}-{4:F2}], Damage [{5:F2}-{6:F2}]\n",
                 ["ReloadConfigFailed"] = "Failed to reload config: {0}",
-                ["NpcInspectInfoV4"] = "NPC {0} (ID: {1})\nSpeed: {2:F2}x via {3} (reference {4:F2}, applied {5:F2})\nHealth: {6:F2}x (current {7:F1}/{8:F1}, original max {9:F1})\nDamage: {10:F2}x\nBehavior: {11} via {12}; aptitude rerolls {13}\nActive encounter: damage received {14:F1}, damage dealt {15:F1}, player involved {16}",
+                ["NpcInspectInfoV5"] = "NPC {0} (ID: {1})\nSpeed: {2:F2}x via {3} (reference {4:F2}, applied {5:F2})\nHealth: {6:F2}x (current {7:F1}/{8:F1}, original max {9:F1})\nDamage: {10:F2}x\nBehavior: {11} via {12}; aptitude rerolls {13}\nApex boss: {17}; kills {18}; growth {19:F2}x; visual size {20:F2}x\nActive encounter: damage received {14:F1}, damage dealt {15:F1}, player involved {16}",
                 ["NpcNotFound"] = "No NPC found or no modifiers applied.",
                 ["NoNpcInRange"] = "No NPC found within 10 units.",
                 ["InspectFailed"] = "Failed to inspect NPC: {0}",
                 ["DebugUsageV1"] = "Usage: npc.debug [on|off|status]",
-                ["DebugEnabledV1"] = "RandomAI debug enabled. Spawn rolls and sampled damage events are written to the server console{0}.",
+                ["DebugEnabledV1"] = "RandomAI debug enabled. Activation rolls, boss growth, and sampled damage events are written to the server console{0}.",
                 ["DebugDisabledV1"] = "RandomAI debug disabled.",
                 ["DebugStatusV1"] = "RandomAI debug is {0}; admin chat broadcast {1}; damage filter {2}; per-NPC damage cooldown {3:F2}s.",
                 ["RerollSuccessV1"] = "Rerolled {0} (ID: {1}): speed {2:F2}x, health {3:F2}x, damage {4:F2}x, behavior {5}.",
@@ -325,7 +346,66 @@ namespace Oxide.Plugins
 
             NetworkableId id = entity.net.ID;
             bool administrative = administrativeRemovals.Remove(id);
+            if (!administrative)
+            {
+                TryGrowBossFromKill(entity, info);
+            }
             EndTelemetryTracking(id, administrative ? "administrative" : "death", info);
+        }
+
+        private void TryGrowBossFromKill(BaseCombatEntity victim, HitInfo info)
+        {
+            if (victim == null || info == null || configData == null || !configData.BossesEnabled)
+            {
+                return;
+            }
+
+            BaseEntity killer = info.Initiator as BaseEntity;
+            NpcModifiers modifiers;
+            if ((killer == null || killer.net == null || !npcModifiers.TryGetValue(killer.net.ID, out modifiers))
+                && info.InitiatorPlayer != null)
+            {
+                killer = info.InitiatorPlayer;
+            }
+
+            if (killer == null || killer == victim || killer.IsDestroyed || killer.net == null
+                || !npcModifiers.TryGetValue(killer.net.ID, out modifiers)
+                || modifiers == null
+                || !modifiers.IsBoss
+                || !IsBossGrowthVictim(victim))
+            {
+                return;
+            }
+
+            modifiers.BossKills++;
+            float oldGrowth = modifiers.BossGrowthMultiplier;
+            float newGrowth = Mathf.Min(
+                configData.BossMaxGrowthMultiplier,
+                oldGrowth * (1f + configData.BossGrowthPerKill));
+            if (newGrowth <= oldGrowth || Mathf.Approximately(newGrowth, oldGrowth))
+            {
+                DebugTrace(
+                    $"APEX {NormalizePrefabName(killer.ShortPrefabName)} (ID: {killer.net.ID}) kill #{modifiers.BossKills} "
+                    + $"against {NormalizePrefabName(victim.ShortPrefabName)}; growth already capped at {oldGrowth:F2}x.");
+                return;
+            }
+
+            ApplyBossGrowth(killer, modifiers, newGrowth, victim);
+        }
+
+        private bool IsBossGrowthVictim(BaseCombatEntity victim)
+        {
+            if (victim == null)
+            {
+                return false;
+            }
+
+            if (victim is BasePlayer)
+            {
+                return true;
+            }
+
+            return IsSupportedTarget(NormalizePrefabName(victim.ShortPrefabName));
         }
 
         private void OnEntityTakeDamage(BaseCombatEntity entity, HitInfo info)
@@ -467,7 +547,8 @@ namespace Oxide.Plugins
                     $"DAMAGE {npcName} (ID: {trackedId}) {direction}: {attackerLabel} -> {victimLabel}; "
                     + $"reported {reportedDamage:F1}, health loss {actualHealthLoss:F1}, victim health {healthBefore:F1}->{healthAfter:F1}/{maxHealth:F1}; "
                     + $"NPC roll speed {modifiers.SpeedMultiplier:F2}x, health {modifiers.HealthMultiplier:F2}x, damage {modifiers.DamageMultiplier:F2}x; "
-                    + $"behavior {modifiers.BehaviorDisposition} via {modifiers.BehaviorAdapter}.");
+                    + $"behavior {modifiers.BehaviorDisposition} via {modifiers.BehaviorAdapter}; "
+                    + $"apex {(modifiers.IsBoss ? "yes" : "no")}, kills {modifiers.BossKills}, growth {modifiers.BossGrowthMultiplier:F2}x.");
             });
         }
 
@@ -635,13 +716,17 @@ namespace Oxide.Plugins
             float oldSpeed = modifiers.SpeedMultiplier;
             float oldHealth = modifiers.HealthMultiplier;
             float oldDamage = modifiers.DamageMultiplier;
-            float newSpeed = UnityEngine.Random.Range(settings.MinSpeedMultiplier, settings.MaxSpeedMultiplier);
-            float newHealth = UnityEngine.Random.Range(settings.MinHealthMultiplier, settings.MaxHealthMultiplier);
-            float newDamage = UnityEngine.Random.Range(settings.MinDamageMultiplier, settings.MaxDamageMultiplier);
+            float aptitudeSpeed = UnityEngine.Random.Range(settings.MinSpeedMultiplier, settings.MaxSpeedMultiplier);
+            float aptitudeHealth = UnityEngine.Random.Range(settings.MinHealthMultiplier, settings.MaxHealthMultiplier);
+            float aptitudeDamage = UnityEngine.Random.Range(settings.MinDamageMultiplier, settings.MaxDamageMultiplier);
+            float newSpeed = GetBossAdjustedMultiplier(aptitudeSpeed, modifiers.BossGrowthMultiplier, MaxAllowedSpeedMultiplier);
+            float newHealth = GetBossAdjustedMultiplier(aptitudeHealth, modifiers.BossGrowthMultiplier, MaxAllowedHealthMultiplier);
+            float newDamage = GetBossAdjustedMultiplier(aptitudeDamage, modifiers.BossGrowthMultiplier, MaxAllowedDamageMultiplier);
 
             if (!ApplySpeedMultiplier(entity, modifiers, newSpeed))
             {
                 newSpeed = 1f;
+                aptitudeSpeed = 1f;
             }
 
             float currentMaxHealth = combatEntity._maxHealth;
@@ -656,14 +741,144 @@ namespace Oxide.Plugins
             modifiers.SpeedMultiplier = newSpeed;
             modifiers.HealthMultiplier = newHealth;
             modifiers.DamageMultiplier = newDamage;
+            modifiers.AptitudeSpeedMultiplier = aptitudeSpeed;
+            modifiers.AptitudeHealthMultiplier = aptitudeHealth;
+            modifiers.AptitudeDamageMultiplier = aptitudeDamage;
             modifiers.AptitudeRerolls++;
-            RecordTelemetryAptitudeRoll(entity, modifiers);
+            RecordOrQueueTelemetryAptitudeRoll(entity, modifiers);
 
             DebugTrace(
                 $"REROLL {NormalizePrefabName(entity.ShortPrefabName)} (ID: {entity.net.ID}, {reason}, config: {configKey}, #{modifiers.AptitudeRerolls}): "
                 + $"speed {oldSpeed:F2}->{newSpeed:F2}x, health {oldHealth:F2}->{newHealth:F2}x ({combatEntity.Health():F1}/{newMaxHealth:F1}), "
                 + $"damage {oldDamage:F2}->{newDamage:F2}x, behavior {modifiers.BehaviorDisposition} via {modifiers.BehaviorAdapter}.");
             return true;
+        }
+
+        private float GetBossAdjustedMultiplier(float aptitudeMultiplier, float growthMultiplier, float safetyCap)
+        {
+            return Mathf.Min(safetyCap, aptitudeMultiplier * Mathf.Max(1f, growthMultiplier));
+        }
+
+        private void ApplyBossGrowth(BaseEntity entity, NpcModifiers modifiers, float newGrowth, BaseCombatEntity victim)
+        {
+            BaseCombatEntity combatEntity = entity as BaseCombatEntity;
+            if (entity == null || entity.IsDestroyed || entity.net == null || combatEntity == null || modifiers == null)
+            {
+                return;
+            }
+
+            float oldGrowth = modifiers.BossGrowthMultiplier;
+            float oldSpeed = modifiers.SpeedMultiplier;
+            float oldHealth = modifiers.HealthMultiplier;
+            float oldDamage = modifiers.DamageMultiplier;
+            float newSpeed = GetBossAdjustedMultiplier(modifiers.AptitudeSpeedMultiplier, newGrowth, MaxAllowedSpeedMultiplier);
+            float newHealth = GetBossAdjustedMultiplier(modifiers.AptitudeHealthMultiplier, newGrowth, MaxAllowedHealthMultiplier);
+            float newDamage = GetBossAdjustedMultiplier(modifiers.AptitudeDamageMultiplier, newGrowth, MaxAllowedDamageMultiplier);
+
+            if (!ApplySpeedMultiplier(entity, modifiers, newSpeed))
+            {
+                newSpeed = oldSpeed;
+            }
+
+            float currentMaxHealth = combatEntity._maxHealth;
+            float healthRatio = currentMaxHealth > 0f
+                ? Mathf.Clamp01(combatEntity.Health() / currentMaxHealth)
+                : 1f;
+            float newMaxHealth = modifiers.OriginalMaxHealth * newHealth;
+            combatEntity.SetMaxHealth(newMaxHealth);
+            combatEntity.SetHealth(newMaxHealth * healthRatio);
+
+            modifiers.BossGrowthMultiplier = newGrowth;
+            modifiers.SpeedMultiplier = newSpeed;
+            modifiers.HealthMultiplier = newHealth;
+            modifiers.DamageMultiplier = newDamage;
+            float visualScale = ApplyBossScale(entity, modifiers);
+            combatEntity.SendNetworkUpdate();
+            RecordOrQueueTelemetryAptitudeRoll(entity, modifiers);
+
+            DebugTrace(
+                $"APEX {NormalizePrefabName(entity.ShortPrefabName)} (ID: {entity.net.ID}) kill #{modifiers.BossKills} "
+                + $"against {NormalizePrefabName(victim.ShortPrefabName)}: growth {oldGrowth:F2}->{newGrowth:F2}x; "
+                + $"speed {oldSpeed:F2}->{newSpeed:F2}x, health {oldHealth:F2}->{newHealth:F2}x "
+                + $"({combatEntity.Health():F1}/{newMaxHealth:F1}), damage {oldDamage:F2}->{newDamage:F2}x, size {visualScale:F2}x.");
+        }
+
+        private float ApplyBossScale(BaseEntity entity, NpcModifiers modifiers)
+        {
+            if (entity == null || entity.IsDestroyed || modifiers == null || !modifiers.BossScaleEligible || configData == null)
+            {
+                return 1f;
+            }
+
+            if (!configData.BossScaleAnimals)
+            {
+                RestoreBossScale(entity, modifiers);
+                return 1f;
+            }
+
+            float scaleMultiplier = CalculateBossScaleMultiplier(modifiers.BossGrowthMultiplier);
+            entity.transform.localScale = modifiers.OriginalScale * scaleMultiplier;
+            entity.networkEntityScale = true;
+            entity.SendNetworkUpdate();
+            return scaleMultiplier;
+        }
+
+        private float CalculateBossScaleMultiplier(float growthMultiplier)
+        {
+            if (configData == null || configData.BossMaxGrowthMultiplier <= 1f)
+            {
+                return 1f;
+            }
+
+            float progress = Mathf.InverseLerp(1f, configData.BossMaxGrowthMultiplier, growthMultiplier);
+            return Mathf.Lerp(1f, configData.BossMaxAnimalScaleMultiplier, progress);
+        }
+
+        private float GetCurrentBossScaleMultiplier(NpcModifiers modifiers)
+        {
+            return modifiers != null && modifiers.IsBoss && modifiers.BossScaleEligible
+                && configData != null && configData.BossScaleAnimals
+                ? CalculateBossScaleMultiplier(modifiers.BossGrowthMultiplier)
+                : 1f;
+        }
+
+        private void SynchronizeBossScaleAfterConfigReload()
+        {
+            foreach (KeyValuePair<NetworkableId, NpcModifiers> pair in npcModifiers.ToList())
+            {
+                NpcModifiers modifiers = pair.Value;
+                if (modifiers == null || !modifiers.IsBoss || !modifiers.BossScaleEligible)
+                {
+                    continue;
+                }
+
+                BaseEntity entity = BaseNetworkable.serverEntities.Find(pair.Key) as BaseEntity;
+                if (entity == null || entity.IsDestroyed)
+                {
+                    continue;
+                }
+
+                if (configData.BossScaleAnimals)
+                {
+                    ApplyBossScale(entity, modifiers);
+                }
+                else
+                {
+                    RestoreBossScale(entity, modifiers);
+                }
+            }
+        }
+
+        private void RestoreBossScale(BaseEntity entity, NpcModifiers modifiers)
+        {
+            if (entity == null || entity.IsDestroyed || modifiers == null || !modifiers.BossScaleEligible)
+            {
+                return;
+            }
+
+            entity.transform.localScale = modifiers.OriginalScale;
+            entity.networkEntityScale = modifiers.OriginalNetworkEntityScale;
+            entity.SendNetworkUpdate();
         }
 
         private bool ApplySpeedMultiplier(BaseEntity entity, NpcModifiers modifiers, float multiplier)
@@ -1052,6 +1267,7 @@ namespace Oxide.Plugins
 
                 RestoreBehaviorBaselines(entity, pair.Value);
                 RestoreSpeed(entity, pair.Value);
+                RestoreBossScale(entity, pair.Value);
 
                 BaseCombatEntity combatEntity = entity as BaseCombatEntity;
                 if (combatEntity != null && pair.Value.OriginalMaxHealth > 0f)
@@ -1110,19 +1326,31 @@ namespace Oxide.Plugins
                 return;
             }
 
+            float aptitudeSpeed = UnityEngine.Random.Range(settings.MinSpeedMultiplier, settings.MaxSpeedMultiplier);
+            float aptitudeHealth = UnityEngine.Random.Range(settings.MinHealthMultiplier, settings.MaxHealthMultiplier);
+            float aptitudeDamage = UnityEngine.Random.Range(settings.MinDamageMultiplier, settings.MaxDamageMultiplier);
+            bool isBoss = configData.BossesEnabled && UnityEngine.Random.value < configData.BossChance;
             var modifiers = new NpcModifiers
             {
-                SpeedMultiplier = UnityEngine.Random.Range(settings.MinSpeedMultiplier, settings.MaxSpeedMultiplier),
-                HealthMultiplier = UnityEngine.Random.Range(settings.MinHealthMultiplier, settings.MaxHealthMultiplier),
-                DamageMultiplier = UnityEngine.Random.Range(settings.MinDamageMultiplier, settings.MaxDamageMultiplier),
+                SpeedMultiplier = aptitudeSpeed,
+                HealthMultiplier = aptitudeHealth,
+                DamageMultiplier = aptitudeDamage,
+                AptitudeSpeedMultiplier = aptitudeSpeed,
+                AptitudeHealthMultiplier = aptitudeHealth,
+                AptitudeDamageMultiplier = aptitudeDamage,
                 BehaviorDisposition = RollBehaviorDisposition(),
-                OriginalMaxHealth = combatEntity._maxHealth
+                OriginalMaxHealth = combatEntity._maxHealth,
+                IsBoss = isBoss,
+                BossScaleEligible = isBoss && SupportedAnimals.Contains(shortName),
+                OriginalScale = entity.transform.localScale,
+                OriginalNetworkEntityScale = entity.networkEntityScale
             };
 
             bool speedApplied = TryApplySpeed(entity, modifiers);
             if (!speedApplied)
             {
                 modifiers.SpeedMultiplier = 1f;
+                modifiers.AptitudeSpeedMultiplier = 1f;
                 Log($"NPC {shortName} (ID: {entity.net.ID}) has no supported speed controller; health only was modified.", "Warning");
             }
 
@@ -1140,12 +1368,13 @@ namespace Oxide.Plugins
             npcModifiers[entity.net.ID] = modifiers;
             StartTelemetry(entity, modifiers);
 
-            Log($"NPC {shortName} (config: {configKey}, ID: {entity.net.ID}) activated with speed {modifiers.SpeedMultiplier:F2} via {modifiers.SpeedAdapter}, health {modifiers.HealthMultiplier:F2}, damage {modifiers.DamageMultiplier:F2}, behavior {modifiers.BehaviorDisposition}.", "Verbose");
+            Log($"NPC {shortName} (config: {configKey}, ID: {entity.net.ID}) activated with speed {modifiers.SpeedMultiplier:F2} via {modifiers.SpeedAdapter}, health {modifiers.HealthMultiplier:F2}, damage {modifiers.DamageMultiplier:F2}, behavior {modifiers.BehaviorDisposition}, apex boss {modifiers.IsBoss}.", "Verbose");
             DebugTrace(
                 $"ACTIVATE {shortName} (ID: {entity.net.ID}, config: {configKey}): "
                 + $"speed {modifiers.OriginalPrimarySpeed:F2}->{GetAppliedPrimarySpeed(modifiers):F2} via {modifiers.SpeedAdapter} ({modifiers.SpeedMultiplier:F2}x); "
                 + $"health {modifiers.OriginalMaxHealth:F1}->{newMaxHealth:F1} ({modifiers.HealthMultiplier:F2}x), current {combatEntity.Health():F1}; "
-                + $"damage {modifiers.DamageMultiplier:F2}x; behavior {modifiers.BehaviorDisposition}.");
+                + $"damage {modifiers.DamageMultiplier:F2}x; behavior {modifiers.BehaviorDisposition}; "
+                + $"apex boss {(modifiers.IsBoss ? "yes" : "no")}.");
         }
 
         private bool TryApplySpeed(BaseEntity entity, NpcModifiers modifiers)
@@ -1468,10 +1697,29 @@ namespace Oxide.Plugins
 
             activeTelemetry[entity.net.ID] = new TelemetryEncounter
             {
+                EntityId = entity.net.ID,
                 PrefabName = prefabName,
                 SpeedBucket = speedBucket,
                 HealthBucket = healthBucket
             };
+        }
+
+        private void RecordOrQueueTelemetryAptitudeRoll(BaseEntity entity, NpcModifiers modifiers)
+        {
+            if (configData == null || !configData.TelemetryEnabled || entity == null || entity.net == null || modifiers == null)
+            {
+                return;
+            }
+
+            TelemetryEncounter encounter;
+            if (activeTelemetry.TryGetValue(entity.net.ID, out encounter) && encounter != null && encounter.InCombat)
+            {
+                modifiers.PendingTelemetryAptitudeRoll = true;
+                return;
+            }
+
+            modifiers.PendingTelemetryAptitudeRoll = false;
+            RecordTelemetryAptitudeRoll(entity, modifiers);
         }
 
         private void RecordTelemetryAptitudeRoll(BaseEntity entity, NpcModifiers modifiers)
@@ -1646,6 +1894,19 @@ namespace Oxide.Plugins
             encounter.LastCombatAt = 0f;
             encounter.DamageReceived = 0d;
             encounter.DamageDealt = 0d;
+
+            NpcModifiers modifiers;
+            if (npcModifiers.TryGetValue(encounter.EntityId, out modifiers)
+                && modifiers != null
+                && modifiers.PendingTelemetryAptitudeRoll)
+            {
+                BaseEntity entity = BaseNetworkable.serverEntities.Find(encounter.EntityId) as BaseEntity;
+                modifiers.PendingTelemetryAptitudeRoll = false;
+                if (entity != null && !entity.IsDestroyed)
+                {
+                    RecordTelemetryAptitudeRoll(entity, modifiers);
+                }
+            }
         }
 
         private void IncrementBucket(Dictionary<string, long> buckets, string key)
@@ -2079,6 +2340,38 @@ namespace Oxide.Plugins
                 changed = true;
             }
 
+            if (!IsFiniteProbability(configData.BossChance))
+            {
+                configData.BossChance = DefaultBossChance;
+                PrintWarning("BossChance must be between 0 and 1; reset to 0.07.");
+                changed = true;
+            }
+
+            if (!IsFinitePositive(configData.BossGrowthPerKill) || configData.BossGrowthPerKill > 1f)
+            {
+                configData.BossGrowthPerKill = DefaultBossGrowthPerKill;
+                PrintWarning("BossGrowthPerKill must be greater than 0 and no more than 1; reset to 0.20.");
+                changed = true;
+            }
+
+            if (!IsFinitePositive(configData.BossMaxGrowthMultiplier)
+                || configData.BossMaxGrowthMultiplier < 1f
+                || configData.BossMaxGrowthMultiplier > 3f)
+            {
+                configData.BossMaxGrowthMultiplier = DefaultBossMaxGrowthMultiplier;
+                PrintWarning("BossMaxGrowthMultiplier must be between 1 and 3; reset to 2.00.");
+                changed = true;
+            }
+
+            if (!IsFinitePositive(configData.BossMaxAnimalScaleMultiplier)
+                || configData.BossMaxAnimalScaleMultiplier < 1f
+                || configData.BossMaxAnimalScaleMultiplier > 2f)
+            {
+                configData.BossMaxAnimalScaleMultiplier = DefaultBossMaxAnimalScaleMultiplier;
+                PrintWarning("BossMaxAnimalScaleMultiplier must be between 1 and 2; reset to 1.50.");
+                changed = true;
+            }
+
             if (configData.ConfigVersion != CurrentConfigVersion)
             {
                 configData.ConfigVersion = CurrentConfigVersion;
@@ -2114,6 +2407,12 @@ namespace Oxide.Plugins
                 BehaviorFleeChance = DefaultBehaviorFleeChance,
                 BehaviorAttackChance = DefaultBehaviorAttackChance,
                 BehaviorFightToDeathChance = DefaultBehaviorFightToDeathChance,
+                BossesEnabled = true,
+                BossChance = DefaultBossChance,
+                BossGrowthPerKill = DefaultBossGrowthPerKill,
+                BossMaxGrowthMultiplier = DefaultBossMaxGrowthMultiplier,
+                BossScaleAnimals = true,
+                BossMaxAnimalScaleMultiplier = DefaultBossMaxAnimalScaleMultiplier,
                 NpcMultipliers = new Dictionary<string, NpcSettings>
                 {
                     ["default"] = Settings(0.8f, 1.2f, 0.8f, 1.2f),
@@ -2380,6 +2679,7 @@ namespace Oxide.Plugins
                 bool telemetryWasEnabled = configData != null && configData.TelemetryEnabled;
                 LoadConfigData(true);
                 SynchronizeTelemetryAfterConfigReload(telemetryWasEnabled);
+                SynchronizeBossScaleAfterConfigReload();
 
                 string message = Msg("ConfigReloaded", player == null ? null : player.UserIDString);
                 message += "\n" + Msg(
@@ -2812,7 +3112,7 @@ namespace Oxide.Plugins
                         bool hasEncounter = activeTelemetry.TryGetValue(entity.net.ID, out encounter);
                         Reply(
                             player,
-                            "NpcInspectInfoV4",
+                            "NpcInspectInfoV5",
                             entity.ShortPrefabName,
                             entity.net.ID,
                             modifiers.SpeedMultiplier,
@@ -2829,7 +3129,11 @@ namespace Oxide.Plugins
                             modifiers.AptitudeRerolls,
                             hasEncounter ? encounter.DamageReceived : 0d,
                             hasEncounter ? encounter.DamageDealt : 0d,
-                            hasEncounter ? (encounter.PlayerInvolved ? "yes" : "no") : "not tracked");
+                            hasEncounter ? (encounter.PlayerInvolved ? "yes" : "no") : "not tracked",
+                            modifiers.IsBoss ? "yes" : "no",
+                            modifiers.BossKills,
+                            modifiers.BossGrowthMultiplier,
+                            GetCurrentBossScaleMultiplier(modifiers));
                         return;
                     }
 

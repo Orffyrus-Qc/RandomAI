@@ -31,6 +31,16 @@ The plugin now has a current-Rust compatibility foundation. The next work should
 
 Exit criterion: no family has an unexplained extreme tail, and its median encounter metrics stay inside its target band.
 
+## Experimental branch — Apex Evolution (1.13.0)
+
+- Implement the interaction-driven 7% Apex roll with no ambient activation work.
+- Grow tracked bosses by 20% after confirmed supported-animal, NPC, or human kills, with a 2.00x cap.
+- Grow animal models uniformly with earned power, capped at 1.50x; leave human NPC scale unchanged.
+- Expose Apex status, kills, growth, size, and damage through bounded debug output and targeted inspection.
+- Verify source invariants, current-server compilation, load/unload restoration, kill attribution, growth caps, and animal collision/navigation behavior on staging.
+
+Exit criterion: Apex growth remains bounded and attributable, model scaling causes no observed navigation/collision regressions, and idle server work stays equivalent to 1.12.0.
+
 ## Milestone 3 — better randomization
 
 - Completed in 1.11.0: probabilistic lifetime rerolls with staggered scheduling and combat-safe numeric changes.

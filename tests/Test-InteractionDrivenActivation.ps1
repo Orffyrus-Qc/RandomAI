@@ -21,7 +21,7 @@ function Assert-True {
     }
 }
 
-Assert-True ($source.Contains('[Info("Random AI", "Orffyrus", "1.12.0")]')) "Expected Random AI 1.12.0."
+Assert-True ($source.Contains('[Info("Random AI", "Orffyrus", "1.13.0")]')) "Expected Apex Evolution 1.13.0."
 Assert-True (-not $source.Contains("private void OnServerInitialized()")) "Ambient startup activation must remain disabled."
 Assert-True (-not $source.Contains("private void OnEntitySpawned(")) "Spawn-time activation must remain disabled."
 Assert-True (-not $source.Contains("SweepAptitudeRerolls")) "The global aptitude sweep must remain disabled."

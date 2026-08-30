@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.13.0 — experimental Apex Evolution branch
+
+- Added a configurable 7% Apex boss roll at first player interaction or explicit admin activation, without restoring startup scans, spawn hooks, or global sweeps.
+- Added 20% compounding speed, health, and outgoing-damage growth for confirmed supported-animal, NPC, and human kills, capped at 2.00x the current aptitude base.
+- Added uniform animal-only visual growth up to 1.50x, with original scale restoration on plugin unload; human NPC models are not scaled.
+- Preserved earned boss growth across later aptitude rerolls and deferred telemetry roll-cell reassignment until active combat finishes.
+- Expanded debug damage lines and `/npc.inspect` with Apex status, kill count, growth, and visual size.
+- Migrated configuration to schema 7 with validated boss chance, per-kill growth, maximum growth, and maximum animal scale settings.
+
 ## 1.12.0 — 2026-08-30
 
 - Replaced world-wide startup and spawn randomization with one-at-a-time activation when a real player exchanges damage with a supported NPC.
