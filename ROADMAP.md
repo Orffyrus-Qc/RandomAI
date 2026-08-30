@@ -1,0 +1,42 @@
+# Random AI roadmap
+
+The plugin now has a current-Rust compatibility foundation. The next work should be driven by measured encounters rather than widening ranges by feel.
+
+## Milestone 1 — compatibility and safety (completed in 1.8.0)
+
+- Support legacy, Gen2, and SimpleShark movement controllers.
+- Replace the legacy `BaseNpc` gate with an explicit supported-prefab policy.
+- Map current prefab names to existing configuration keys.
+- Separate chat and console command handlers and enforce permissions for player-console calls.
+- Preserve custom configuration during schema migration and validate multiplier ranges.
+- Apply to existing NPCs on late load, clean stale tracking, restore values on unload, and preserve health percentage.
+- Verify compile, load, persistence, exclusions, commands, and unload restoration on a current dedicated server.
+
+## Milestone 2 — measured balance tuning (in progress)
+
+- Completed in 1.9.0: opt-in aggregate telemetry for prefab, rolled multipliers, death lifetime, effective damage dealt/taken, killer category, and encounter outcome. No player identity or raw encounter records are stored.
+- Completed in 1.9.0: multiplier and time-to-kill histograms, censored/admin separation, periodic persistence, summaries, and confirmed-reset tooling.
+- Collect at least 200 ordinary encounters per common NPC family and 50 per rare/boss family on a staging server.
+- Define target difficulty bands for wildlife, ordinary scientists, heavy scientists, and aquatic threats.
+- Recenter the legacy ranges using median time-to-kill, escape rate, and damage received; review the aggressive wolf/panther/tiger speed caps first.
+- Publish the dataset summary and rationale before changing defaults.
+
+Exit criterion: no family has an unexplained extreme tail, and its median encounter metrics stay inside its target band.
+
+## Milestone 3 — better randomization
+
+- Replace independent uniform rolls with configurable distributions or named presets.
+- Add an optional encounter-budget mode that prevents speed and health from both rolling at their maximum.
+- Add weighted archetypes such as agile/fragile, standard, and slow/tank.
+- Provide per-family hard caps and a migration path that keeps existing range-only configs valid.
+
+Exit criterion: generated NPCs are varied but bounded, explainable through `/npc.inspect`, and backward compatible.
+
+## Milestone 4 — release engineering
+
+- Extract classification, alias resolution, validation, and roll selection into testable helpers.
+- Add automated tests for configuration migration, exclusions, aliases, bounds, and deterministic seeded rolls.
+- Add a current-prefab smoke test to the release checklist and rerun it after Rust protocol updates.
+- Document upgrade and rollback procedures, then publish a release candidate before updating the public listing.
+
+Exit criterion: a clean server install and a 1.7.x upgrade both pass the automated and live smoke-test matrices.

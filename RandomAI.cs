@@ -1,83 +1,145 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
-using Oxide.Core;
-using Oxide.Core.Plugins;
+using System.Reflection;
 using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Random AI", "Orffyrus", "1.7.14")]
-    [Description("Applies random speed and health multipliers to all listed NPCs (scientists and animals, including polar bears, excluding horses, chickens, and snakes) with specific configurable ranges per type, with reversal on unload and a command to respawn listed NPCs.")]
+    [Info("Random AI", "Orffyrus", "1.9.0")]
+    [Description("Applies configurable speed and health variation to supported Rust scientist and animal NPCs, including current Gen2 AI controllers.")]
     public class RandomAI : RustPlugin
     {
+        private const string AdminPermission = "randomai.npc.admin";
+        private const int CurrentConfigVersion = 3;
+        private const int CurrentTelemetryDataVersion = 1;
+        private const string TelemetryDataFileName = "RandomAI_Telemetry";
+        private const float TelemetrySaveIntervalSeconds = 300f;
+        private const float MaxAllowedSpeedMultiplier = 5f;
+        private const float MaxAllowedHealthMultiplier = 10f;
+
+        private static readonly string[] Gen2SpeedFields =
+        {
+            "sneakSpeed",
+            "walkSpeed",
+            "jogSpeed",
+            "runSpeed",
+            "sprintSpeed",
+            "fullSprintSpeed",
+            "swimSpeed",
+            "swimSprintSpeed"
+        };
+
+        private static readonly string[] SharkSpeedFields =
+        {
+            "minSpeed",
+            "maxSpeed",
+            "currentSpeed"
+        };
+
+        private static readonly HashSet<string> SupportedAnimals = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "bear",
+            "polarbear",
+            "boar",
+            "stag",
+            "wolf",
+            "wolf2",
+            "tiger",
+            "panther",
+            "crocodile",
+            "shark",
+            "simpleshark"
+        };
+
+        private static readonly string[] ExcludedNameFragments =
+        {
+            "horse",
+            "chicken",
+            "snake",
+            "tutorial",
+            "zombie",
+            "bottest",
+            "npcplayertest",
+            "frankenstein"
+        };
+
         private ConfigData configData;
-        private Dictionary<NetworkableId, NpcModifiers> npcModifiers = new Dictionary<NetworkableId, NpcModifiers>();
-        private readonly string[] excludedPrefabs = new[] { "horse", "chicken", "snake" };
+        private readonly Dictionary<NetworkableId, NpcModifiers> npcModifiers = new Dictionary<NetworkableId, NpcModifiers>();
+        private readonly Dictionary<NetworkableId, TelemetryEncounter> activeTelemetry = new Dictionary<NetworkableId, TelemetryEncounter>();
+        private readonly HashSet<NetworkableId> administrativeRemovals = new HashSet<NetworkableId>();
+        private TelemetryData telemetryData;
 
         public class NpcModifiers
         {
-            public float SpeedMultiplier { get; set; } = 1.0f;
-            public float HealthMultiplier { get; set; } = 1.0f;
-            public float OriginalSpeed { get; set; }
+            public float SpeedMultiplier { get; set; } = 1f;
+            public float HealthMultiplier { get; set; } = 1f;
             public float OriginalMaxHealth { get; set; }
+            public float OriginalPrimarySpeed { get; set; }
+            public string SpeedAdapter { get; set; } = "none";
+            public Dictionary<string, float> OriginalSpeedValues { get; set; } = new Dictionary<string, float>();
         }
 
         public class NpcSettings
         {
-            public float MinSpeedMultiplier { get; set; } = 0.5f;
-            public float MaxSpeedMultiplier { get; set; } = 2.0f;
+            public float MinSpeedMultiplier { get; set; } = 0.8f;
+            public float MaxSpeedMultiplier { get; set; } = 1.2f;
             public float MinHealthMultiplier { get; set; } = 0.8f;
             public float MaxHealthMultiplier { get; set; } = 1.2f;
         }
 
         public class ConfigData
         {
-            public bool DebugMode { get; set; } = false;
-            public string LogLevel { get; set; } = "Warning"; // Options: Verbose, Warning, Error
-            public Dictionary<string, NpcSettings> NpcMultipliers { get; set; } = new Dictionary<string, NpcSettings>
-            {
-                ["default"] = new NpcSettings
-                {
-                    MinSpeedMultiplier = 0.8f,
-                    MaxSpeedMultiplier = 1.2f,
-                    MinHealthMultiplier = 0.8f,
-                    MaxHealthMultiplier = 1.2f
-                },
-                ["scientistnpc_peacekeeper"] = new NpcSettings { MinSpeedMultiplier = 0.7f, MaxSpeedMultiplier = 1.3f, MinHealthMultiplier = 0.8f, MaxHealthMultiplier = 1.1f },
-                ["scientistnpc_heavy"] = new NpcSettings { MinSpeedMultiplier = 0.6f, MaxSpeedMultiplier = 1.2f, MinHealthMultiplier = 0.9f, MaxHealthMultiplier = 1.4f },
-                ["scientistnpc_cargo"] = new NpcSettings { MinSpeedMultiplier = 0.7f, MaxSpeedMultiplier = 1.4f, MinHealthMultiplier = 0.8f, MaxHealthMultiplier = 1.2f },
-                ["scientistnpc_tunnel"] = new NpcSettings { MinSpeedMultiplier = 0.7f, MaxSpeedMultiplier = 1.3f, MinHealthMultiplier = 0.8f, MaxHealthMultiplier = 1.2f },
-                ["scientistnpc_underwater"] = new NpcSettings { MinSpeedMultiplier = 0.6f, MaxSpeedMultiplier = 1.2f, MinHealthMultiplier = 0.9f, MaxHealthMultiplier = 1.3f },
-                ["scientistnpc_excavator"] = new NpcSettings { MinSpeedMultiplier = 0.7f, MaxSpeedMultiplier = 1.3f, MinHealthMultiplier = 0.8f, MaxHealthMultiplier = 1.2f },
-                ["scientistnpc_patrol"] = new NpcSettings { MinSpeedMultiplier = 0.8f, MaxSpeedMultiplier = 1.5f, MinHealthMultiplier = 0.8f, MaxHealthMultiplier = 1.2f },
-                ["scientistnpc_military_base"] = new NpcSettings { MinSpeedMultiplier = 0.7f, MaxSpeedMultiplier = 1.4f, MinHealthMultiplier = 0.9f, MaxHealthMultiplier = 1.3f },
-                ["boar"] = new NpcSettings { MinSpeedMultiplier = 0.6f, MaxSpeedMultiplier = 1.4f, MinHealthMultiplier = 0.7f, MaxHealthMultiplier = 1.3f },
-                ["bear"] = new NpcSettings { MinSpeedMultiplier = 0.4f, MaxSpeedMultiplier = 1.2f, MinHealthMultiplier = 0.9f, MaxHealthMultiplier = 1.4f },
-                ["polarbear"] = new NpcSettings { MinSpeedMultiplier = 0.4f, MaxSpeedMultiplier = 1.2f, MinHealthMultiplier = 0.9f, MaxHealthMultiplier = 1.5f },
-                ["wolf"] = new NpcSettings { MinSpeedMultiplier = 0.8f, MaxSpeedMultiplier = 2.2f, MinHealthMultiplier = 0.8f, MaxHealthMultiplier = 1.3f },
-                ["stag"] = new NpcSettings { MinSpeedMultiplier = 0.7f, MaxSpeedMultiplier = 1.6f, MinHealthMultiplier = 0.7f, MaxHealthMultiplier = 1.2f },
-                ["shark"] = new NpcSettings { MinSpeedMultiplier = 0.6f, MaxSpeedMultiplier = 2.0f, MinHealthMultiplier = 0.9f, MaxHealthMultiplier = 1.4f },
-                ["crocodile"] = new NpcSettings { MinSpeedMultiplier = 0.5f, MaxSpeedMultiplier = 1.8f, MinHealthMultiplier = 0.9f, MaxHealthMultiplier = 1.5f },
-                ["panther"] = new NpcSettings { MinSpeedMultiplier = 0.7f, MaxSpeedMultiplier = 2.5f, MinHealthMultiplier = 0.8f, MaxHealthMultiplier = 1.3f },
-                ["tiger"] = new NpcSettings { MinSpeedMultiplier = 0.7f, MaxSpeedMultiplier = 2.6f, MinHealthMultiplier = 0.8f, MaxHealthMultiplier = 1.4f }
-            };
+            public int ConfigVersion { get; set; } = CurrentConfigVersion;
+            public bool DebugMode { get; set; }
+            public string LogLevel { get; set; } = "Warning";
+            public bool TelemetryEnabled { get; set; }
+            public Dictionary<string, NpcSettings> NpcMultipliers { get; set; } = new Dictionary<string, NpcSettings>();
+        }
 
-            public Dictionary<string, object> ToDictionary()
-            {
-                return new Dictionary<string, object>
-                {
-                    ["DebugMode"] = DebugMode,
-                    ["LogLevel"] = LogLevel,
-                    ["NpcMultipliers"] = NpcMultipliers
-                };
-            }
+        public class TelemetryData
+        {
+            public int DataVersion { get; set; } = CurrentTelemetryDataVersion;
+            public string StartedUtc { get; set; } = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+            public string LastSavedUtc { get; set; }
+            public Dictionary<string, TelemetryAggregate> Npcs { get; set; } = new Dictionary<string, TelemetryAggregate>();
+        }
+
+        public class TelemetryAggregate
+        {
+            public long Spawns { get; set; }
+            public long CompletedSamples { get; set; }
+            public long Deaths { get; set; }
+            public long PlayerKills { get; set; }
+            public long NpcKills { get; set; }
+            public long EnvironmentalDeaths { get; set; }
+            public long AdministrativeRemovals { get; set; }
+            public long CensoredSamples { get; set; }
+            public double TotalLifetimeSeconds { get; set; }
+            public double TotalDamageReceived { get; set; }
+            public double TotalDamageDealt { get; set; }
+            public double SumSpeedMultiplier { get; set; }
+            public double SumSpeedMultiplierSquared { get; set; }
+            public double SumHealthMultiplier { get; set; }
+            public double SumHealthMultiplierSquared { get; set; }
+            public Dictionary<string, long> SpeedBuckets { get; set; } = new Dictionary<string, long>();
+            public Dictionary<string, long> HealthBuckets { get; set; } = new Dictionary<string, long>();
+            public Dictionary<string, long> LifetimeBuckets { get; set; } = new Dictionary<string, long>();
+        }
+
+        private class TelemetryEncounter
+        {
+            public string PrefabName { get; set; }
+            public float StartedAt { get; set; }
+            public double DamageReceived { get; set; }
+            public double DamageDealt { get; set; }
         }
 
         protected override void LoadDefaultConfig()
         {
-            PrintWarning("Creating new configuration file for RandomAI...");
-            configData = new ConfigData();
+            PrintWarning("Creating a new configuration file for RandomAI...");
+            configData = CreateDefaultConfig();
             Config.WriteObject(configData, true);
         }
 
@@ -87,218 +149,937 @@ namespace Oxide.Plugins
             {
                 ["NoPermission"] = "You do not have permission to use this command.",
                 ["PlayerOnly"] = "This command can only be used in-game by a player.",
-                ["RespawnSuccess"] = "Respawned {0} NPCs. New instances will spawn with random multipliers.",
-                ["RespawnFailed"] = "Failed to respawn NPCs: {0}",
+                ["RespawnSuccessV2"] = "Removed {0} supported NPCs. Population spawners may replace them with new randomized instances.",
+                ["RespawnFailed"] = "Failed to remove supported NPCs: {0}",
                 ["ConfigReloaded"] = "RandomAI config reloaded!",
                 ["ConfigReloadedDetailsHeader"] = "\nLoaded NPC Types:\n",
                 ["ConfigReloadedDetailsLine"] = "- {0}: Speed [{1:F2}-{2:F2}], Health [{3:F2}-{4:F2}]\n",
                 ["ReloadConfigFailed"] = "Failed to reload config: {0}",
-                ["NpcInspectInfo"] = "NPC {0} (ID: {1})\nSpeed: {2:F2}x (Original: {3:F2})\nHealth: {4:F2}x (Original Max: {5:F2})",
+                ["NpcInspectInfoV2"] = "NPC {0} (ID: {1})\nSpeed: {2:F2}x via {3} (Original reference: {4:F2})\nHealth: {5:F2}x (Original Max: {6:F2})",
                 ["NpcNotFound"] = "No NPC found or no modifiers applied.",
                 ["NoNpcInRange"] = "No NPC found within 10 units.",
-                ["InspectFailed"] = "Failed to inspect NPC: {0}"
+                ["InspectFailed"] = "Failed to inspect NPC: {0}",
+                ["TelemetryStatusV1"] = "Telemetry is {0}. Active samples: {1}; prefab groups: {2}; recorded spawns: {3}; completed samples: {4}.",
+                ["TelemetrySummaryHeaderV1"] = "RandomAI telemetry summary ({0} prefab groups):",
+                ["TelemetrySummaryLineV1"] = "{0}: spawns {1}, completed {2}, deaths {3} (player {4}, NPC {5}, environment {6}), admin/censored {7}/{8}, mean lifetime {9:F1}s, mean speed {10:F2}x, mean health {11:F2}x, damage in/out {12:F1}/{13:F1}",
+                ["TelemetryNoDataV1"] = "No telemetry data is available for '{0}'.",
+                ["TelemetrySavedV1"] = "RandomAI telemetry saved.",
+                ["TelemetryResetPromptV1"] = "Use 'npc.telemetry reset confirm' to clear all aggregate telemetry data.",
+                ["TelemetryResetV1"] = "RandomAI aggregate telemetry was reset; active supported NPCs now begin fresh samples.",
+                ["TelemetryUsageV1"] = "Usage: npc.telemetry [status|summary [prefab]|save|reset confirm]",
+                ["TelemetryConfigStateV1"] = "Telemetry collection: {0}."
             }, this);
-        }
-
-        private string Msg(string key, string userId, params object[] args)
-        {
-            var message = lang.GetMessage(key, this, userId);
-            return args.Length > 0 ? string.Format(message, args) : message;
-        }
-
-        private void Reply(BasePlayer player, string key, params object[] args)
-        {
-            string message = Msg(key, player?.UserIDString, args);
-            if (player != null)
-            {
-                SendReply(player, message);
-            }
-            else
-            {
-                Puts(message);
-            }
         }
 
         private void Init()
         {
-            try
+            LoadConfigData(true);
+            LoadTelemetryData();
+            permission.RegisterPermission(AdminPermission, this);
+            timer.Every(TelemetrySaveIntervalSeconds, () =>
             {
-                configData = Config.ReadObject<ConfigData>();
-                if (configData == null || !ValidateConfig())
+                if (configData != null && configData.TelemetryEnabled)
                 {
-                    LoadDefaultConfig();
+                    SaveTelemetryData();
                 }
-                permission.RegisterPermission("randomai.npc.admin", this);
-                Log("Plugin initialized successfully.", "Verbose");
-            }
-            catch (Exception ex)
-            {
-                PrintError($"Failed to initialize plugin: {ex.Message}");
-            }
+            });
+            Log("Plugin initialized successfully.", "Verbose");
         }
 
-        private bool ValidateConfig()
+        private void OnServerInitialized()
         {
-            bool isValid = true;
-            foreach (var pair in configData.NpcMultipliers)
+            timer.Once(0.25f, () =>
             {
-                var settings = pair.Value;
-                if (settings.MinSpeedMultiplier < 0 || settings.MaxSpeedMultiplier < settings.MinSpeedMultiplier)
+                foreach (BaseEntity entity in BaseNetworkable.serverEntities.OfType<BaseEntity>().ToList())
                 {
-                    PrintWarning($"Invalid speed multipliers for {pair.Key}: Min={settings.MinSpeedMultiplier}, Max={settings.MaxSpeedMultiplier}");
-                    isValid = false;
+                    TryApplyModifiers(entity);
                 }
-                if (settings.MinHealthMultiplier < 0 || settings.MaxHealthMultiplier < settings.MinHealthMultiplier)
-                {
-                    PrintWarning($"Invalid health multipliers for {pair.Key}: Min={settings.MinHealthMultiplier}, Max={settings.MaxHealthMultiplier}");
-                    isValid = false;
-                }
-            }
-            return isValid;
-        }
-
-        private bool IsExcluded(string prefabName)
-        {
-            return excludedPrefabs.Any(excluded => prefabName.IndexOf(excluded, StringComparison.OrdinalIgnoreCase) >= 0);
-        }
-
-        private void Log(string message, string level = "Warning")
-        {
-            if (configData != null && configData.DebugMode && (configData.LogLevel == "Verbose" || configData.LogLevel == level))
-            {
-                Puts($"[{level}] {message}");
-            }
+            });
         }
 
         private void OnEntitySpawned(BaseEntity entity)
         {
-            if (entity == null || entity.net == null) return;
-
-            if (!(entity is BaseNpc)) return;
-
-            string prefabName = entity.ShortPrefabName.ToLower();
-            string npcType = prefabName;
-
-            // Check for excluded NPCs (horses, chickens, snakes)
-            if (IsExcluded(prefabName))
+            if (entity == null || entity.net == null)
             {
-                Log($"NPC {entity.ShortPrefabName} (ID: {entity.net.ID}) is excluded; no modifiers applied.", "Verbose");
                 return;
             }
 
-            // Determine if NPC is a scientist or animal
-            bool isScientist = prefabName.Contains("scientistnpc");
-            bool isAnimal = entity is BaseAnimalNPC;
-
-            if (!isScientist && !isAnimal)
-            {
-                Log($"NPC {entity.ShortPrefabName} (ID: {entity.net.ID}) is neither a scientist nor an animal; no modifiers applied.", "Warning");
-                return;
-            }
-
-            // Check if NPC has a specific config entry
-            if (!configData.NpcMultipliers.ContainsKey(npcType))
-            {
-                npcType = "default";
-                Log($"NPC {entity.ShortPrefabName} (ID: {entity.net.ID}) not found in config; using default settings.", "Warning");
-            }
-            else
-            {
-                Log($"NPC {entity.ShortPrefabName} (ID: {entity.net.ID}) using specific config for {npcType}.", "Verbose");
-            }
-
-            if (configData.NpcMultipliers.TryGetValue(npcType, out var settings))
-            {
-                var modifiers = new NpcModifiers
-                {
-                    SpeedMultiplier = UnityEngine.Random.Range(settings.MinSpeedMultiplier, settings.MaxSpeedMultiplier),
-                    HealthMultiplier = UnityEngine.Random.Range(settings.MinHealthMultiplier, settings.MaxHealthMultiplier)
-                };
-
-                var navigator = entity.GetComponent<BaseNavigator>();
-                if (navigator != null)
-                {
-                    modifiers.OriginalSpeed = navigator.Speed;
-                    navigator.Speed *= modifiers.SpeedMultiplier;
-                }
-                else
-                {
-                    Log($"NPC {entity.ShortPrefabName} (Type: {npcType}, ID: {entity.net.ID}) has no BaseNavigator component; speed not modified.", "Warning");
-                }
-
-                if (entity is BaseCombatEntity combatEntity)
-                {
-                    modifiers.OriginalMaxHealth = combatEntity._maxHealth;
-                    combatEntity._maxHealth *= modifiers.HealthMultiplier;
-                    combatEntity._health = combatEntity._maxHealth;
-                    Log($"NPC {entity.ShortPrefabName} (Type: {npcType}, ID: {entity.net.ID}) health set to: {combatEntity._health:F2}", "Verbose");
-                }
-
-                npcModifiers[entity.net.ID] = modifiers;
-
-                Log($"NPC {entity.ShortPrefabName} (Type: {npcType}, ID: {entity.net.ID}) assigned speed: {modifiers.SpeedMultiplier:F2}, health: {modifiers.HealthMultiplier:F2}", "Verbose");
-            }
+            timer.Once(0.1f, () => TryApplyModifiers(entity));
         }
 
         private void OnEntityKill(BaseCombatEntity entity)
         {
-            if (entity != null && npcModifiers.ContainsKey(entity.net.ID))
+            if (entity == null || entity.net == null)
             {
-                npcModifiers.Remove(entity.net.ID);
-                Log($"NPC {entity.ShortPrefabName} (ID: {entity.net.ID}) killed; removed from modifiers.", "Verbose");
+                return;
+            }
+
+            NetworkableId id = entity.net.ID;
+            bool administrative = administrativeRemovals.Remove(id);
+            if (activeTelemetry.ContainsKey(id))
+            {
+                FinalizeTelemetry(id, administrative ? "administrative" : "censored", null);
+            }
+
+            if (npcModifiers.Remove(id))
+            {
+                Log($"NPC {entity.ShortPrefabName} (ID: {entity.net.ID}) killed; removed from modifier tracking.", "Verbose");
+            }
+        }
+
+        private void OnEntityDeath(BaseCombatEntity entity, HitInfo info)
+        {
+            if (entity == null || entity.net == null)
+            {
+                return;
+            }
+
+            NetworkableId id = entity.net.ID;
+            bool administrative = administrativeRemovals.Remove(id);
+            FinalizeTelemetry(id, administrative ? "administrative" : "death", info);
+        }
+
+        private void OnEntityTakeDamage(BaseCombatEntity entity, HitInfo info)
+        {
+            if (configData == null || !configData.TelemetryEnabled || info == null)
+            {
+                return;
+            }
+
+            float damage = info.damageTypes.Total();
+            if (!IsFinitePositive(damage))
+            {
+                return;
+            }
+
+            float effectiveDamage = entity == null
+                ? damage
+                : Mathf.Min(damage, Mathf.Max(0f, entity.Health()));
+            if (!IsFinitePositive(effectiveDamage))
+            {
+                return;
+            }
+
+            TelemetryEncounter victimEncounter;
+            if (entity != null && entity.net != null && activeTelemetry.TryGetValue(entity.net.ID, out victimEncounter))
+            {
+                victimEncounter.DamageReceived += effectiveDamage;
+            }
+
+            BaseEntity attacker = info.Initiator as BaseEntity;
+            TelemetryEncounter attackerEncounter;
+            if (attacker != null && attacker.net != null && activeTelemetry.TryGetValue(attacker.net.ID, out attackerEncounter))
+            {
+                attackerEncounter.DamageDealt += effectiveDamage;
+            }
+        }
+
+        private void OnServerSave()
+        {
+            List<NetworkableId> staleIds = npcModifiers.Keys
+                .Where(id => BaseNetworkable.serverEntities.Find(id) == null)
+                .ToList();
+
+            foreach (NetworkableId id in staleIds)
+            {
+                npcModifiers.Remove(id);
+            }
+
+            if (staleIds.Count > 0)
+            {
+                Log($"Cleaned up {staleIds.Count} stale NPC entries.", "Verbose");
+            }
+
+            if (configData != null && configData.TelemetryEnabled)
+            {
+                SaveTelemetryData();
             }
         }
 
         private void Unload()
         {
-            foreach (var pair in npcModifiers.ToList())
+            foreach (NetworkableId id in activeTelemetry.Keys.ToList())
             {
-                var entity = BaseNetworkable.serverEntities.Find(pair.Key) as BaseEntity;
+                FinalizeTelemetry(id, "censored", null);
+            }
+            SaveTelemetryData();
+
+            foreach (KeyValuePair<NetworkableId, NpcModifiers> pair in npcModifiers.ToList())
+            {
+                BaseEntity entity = BaseNetworkable.serverEntities.Find(pair.Key) as BaseEntity;
                 if (entity == null || entity.IsDestroyed)
                 {
                     npcModifiers.Remove(pair.Key);
                     continue;
                 }
 
-                var modifiers = pair.Value;
+                RestoreSpeed(entity, pair.Value);
 
-                var navigator = entity.GetComponent<BaseNavigator>();
-                if (navigator != null)
+                BaseCombatEntity combatEntity = entity as BaseCombatEntity;
+                if (combatEntity != null && pair.Value.OriginalMaxHealth > 0f)
                 {
-                    navigator.Speed = modifiers.OriginalSpeed;
-                    Log($"Restored speed for NPC {entity.ShortPrefabName} (ID: {pair.Key}) to {modifiers.OriginalSpeed:F2}", "Verbose");
-                }
-
-                if (entity is BaseCombatEntity combatEntity)
-                {
-                    combatEntity._maxHealth = modifiers.OriginalMaxHealth;
-                    combatEntity._health = Mathf.Min(combatEntity._health, modifiers.OriginalMaxHealth);
-                    Log($"Restored health for NPC {entity.ShortPrefabName} (ID: {pair.Key}) to max {modifiers.OriginalMaxHealth:F2}, current {combatEntity._health:F2}", "Verbose");
+                    float modifiedMaxHealth = combatEntity._maxHealth;
+                    float healthRatio = modifiedMaxHealth > 0f
+                        ? Mathf.Clamp01(combatEntity.Health() / modifiedMaxHealth)
+                        : 1f;
+                    combatEntity.SetMaxHealth(pair.Value.OriginalMaxHealth);
+                    combatEntity.SetHealth(pair.Value.OriginalMaxHealth * healthRatio);
+                    combatEntity.SendNetworkUpdate();
+                    Log($"Restored health for NPC {entity.ShortPrefabName} (ID: {pair.Key}) to max {pair.Value.OriginalMaxHealth:F2}.", "Verbose");
                 }
 
                 npcModifiers.Remove(pair.Key);
             }
 
-            Log("RandomAI unloaded, all NPC modifiers restored.", "Verbose");
+            Log("RandomAI unloaded; all tracked NPC modifiers were restored.", "Verbose");
         }
 
-        private void OnServerSave()
+        private void TryApplyModifiers(BaseEntity entity)
         {
-            var staleIds = npcModifiers.Keys.Where(id => BaseNetworkable.serverEntities.Find(id) == null).ToList();
-            foreach (var id in staleIds)
+            if (entity == null || entity.IsDestroyed || entity.net == null || configData == null)
             {
-                npcModifiers.Remove(id);
+                return;
             }
-            if (configData.DebugMode && staleIds.Count > 0)
+
+            if (npcModifiers.ContainsKey(entity.net.ID))
             {
-                Log($"Cleaned up {staleIds.Count} stale NPC entries.", "Verbose");
+                return;
+            }
+
+            string shortName = NormalizePrefabName(entity.ShortPrefabName);
+            if (!IsSupportedTarget(shortName))
+            {
+                return;
+            }
+
+            BaseCombatEntity combatEntity = entity as BaseCombatEntity;
+            if (combatEntity == null)
+            {
+                Log($"Supported prefab {shortName} is not a BaseCombatEntity; no modifiers applied.", "Warning");
+                return;
+            }
+
+            if (combatEntity.IsDead())
+            {
+                return;
+            }
+
+            NpcSettings settings;
+            string configKey;
+            if (!TryResolveSettings(shortName, out settings, out configKey))
+            {
+                Log($"No usable configuration was found for supported NPC {shortName}.", "Warning");
+                return;
+            }
+
+            var modifiers = new NpcModifiers
+            {
+                SpeedMultiplier = UnityEngine.Random.Range(settings.MinSpeedMultiplier, settings.MaxSpeedMultiplier),
+                HealthMultiplier = UnityEngine.Random.Range(settings.MinHealthMultiplier, settings.MaxHealthMultiplier),
+                OriginalMaxHealth = combatEntity._maxHealth
+            };
+
+            bool speedApplied = TryApplySpeed(entity, modifiers);
+            if (!speedApplied)
+            {
+                modifiers.SpeedMultiplier = 1f;
+                Log($"NPC {shortName} (ID: {entity.net.ID}) has no supported speed controller; health only was modified.", "Warning");
+            }
+
+            float originalHealthRatio = modifiers.OriginalMaxHealth > 0f
+                ? Mathf.Clamp01(combatEntity.Health() / modifiers.OriginalMaxHealth)
+                : 1f;
+            float newMaxHealth = modifiers.OriginalMaxHealth * modifiers.HealthMultiplier;
+            combatEntity.SetMaxHealth(newMaxHealth);
+            combatEntity.SetHealth(newMaxHealth * originalHealthRatio);
+            combatEntity.SendNetworkUpdate();
+
+            npcModifiers[entity.net.ID] = modifiers;
+            StartTelemetry(entity, modifiers);
+
+            Log($"NPC {shortName} (config: {configKey}, ID: {entity.net.ID}) assigned speed {modifiers.SpeedMultiplier:F2} via {modifiers.SpeedAdapter}, health {modifiers.HealthMultiplier:F2}.", "Verbose");
+        }
+
+        private bool TryApplySpeed(BaseEntity entity, NpcModifiers modifiers)
+        {
+            BaseNavigator navigator = entity.GetComponent<BaseNavigator>();
+            if (navigator != null && IsFinitePositive(navigator.Speed))
+            {
+                modifiers.SpeedAdapter = "BaseNavigator";
+                modifiers.OriginalPrimarySpeed = navigator.Speed;
+                modifiers.OriginalSpeedValues["Speed"] = navigator.Speed;
+                navigator.Speed *= modifiers.SpeedMultiplier;
+                return true;
+            }
+
+            Component gen2Agent = FindComponentByTypeName(entity, "RustNavMeshAgent");
+            if (gen2Agent != null && CaptureAndScaleFields(gen2Agent, Gen2SpeedFields, modifiers))
+            {
+                modifiers.SpeedAdapter = "RustNavMeshAgent";
+                modifiers.OriginalPrimarySpeed = GetPrimarySpeed(modifiers.OriginalSpeedValues, "runSpeed", "jogSpeed", "walkSpeed");
+                return true;
+            }
+
+            if (string.Equals(entity.GetType().Name, "SimpleShark", StringComparison.OrdinalIgnoreCase)
+                && CaptureAndScaleFields(entity, SharkSpeedFields, modifiers))
+            {
+                modifiers.SpeedAdapter = "SimpleShark";
+                modifiers.OriginalPrimarySpeed = GetPrimarySpeed(modifiers.OriginalSpeedValues, "maxSpeed", "minSpeed", "currentSpeed");
+                return true;
+            }
+
+            return false;
+        }
+
+        private void RestoreSpeed(BaseEntity entity, NpcModifiers modifiers)
+        {
+            if (modifiers.SpeedAdapter == "none")
+            {
+                return;
+            }
+
+            if (modifiers.SpeedAdapter == "BaseNavigator")
+            {
+                BaseNavigator navigator = entity.GetComponent<BaseNavigator>();
+                float originalSpeed;
+                if (navigator != null && modifiers.OriginalSpeedValues.TryGetValue("Speed", out originalSpeed))
+                {
+                    navigator.Speed = originalSpeed;
+                }
+
+                return;
+            }
+
+            object component = modifiers.SpeedAdapter == "SimpleShark"
+                ? entity
+                : FindComponentByTypeName(entity, modifiers.SpeedAdapter);
+
+            if (component == null)
+            {
+                Log($"Could not restore {modifiers.SpeedAdapter} speed fields for {entity.ShortPrefabName}.", "Warning");
+                return;
+            }
+
+            Type componentType = component.GetType();
+            foreach (KeyValuePair<string, float> pair in modifiers.OriginalSpeedValues)
+            {
+                FieldInfo field = componentType.GetField(pair.Key, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                if (field != null && field.FieldType == typeof(float))
+                {
+                    field.SetValue(component, pair.Value);
+                }
             }
         }
 
-        [ChatCommand("npc.respawn"), ConsoleCommand("npc.respawn"), Permission("randomai.npc.admin")]
-        private void RespawnCommand(BasePlayer player, string command, string[] args)
+        private bool CaptureAndScaleFields(object component, IEnumerable<string> fieldNames, NpcModifiers modifiers)
         {
-            if (!permission.UserHasPermission(player?.UserIDString ?? "server_console", "randomai.npc.admin"))
+            Type componentType = component.GetType();
+            int scaledFields = 0;
+
+            foreach (string fieldName in fieldNames)
+            {
+                FieldInfo field = componentType.GetField(fieldName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                if (field == null || field.FieldType != typeof(float))
+                {
+                    continue;
+                }
+
+                float originalValue = (float)field.GetValue(component);
+                if (!IsFinitePositive(originalValue))
+                {
+                    continue;
+                }
+
+                modifiers.OriginalSpeedValues[fieldName] = originalValue;
+                field.SetValue(component, originalValue * modifiers.SpeedMultiplier);
+                scaledFields++;
+            }
+
+            return scaledFields > 0;
+        }
+
+        private Component FindComponentByTypeName(BaseEntity entity, string typeName)
+        {
+            return entity.GetComponents<Component>()
+                .FirstOrDefault(component => component != null
+                    && string.Equals(component.GetType().Name, typeName, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private float GetPrimarySpeed(Dictionary<string, float> values, params string[] preferredFields)
+        {
+            foreach (string fieldName in preferredFields)
+            {
+                float value;
+                if (values.TryGetValue(fieldName, out value))
+                {
+                    return value;
+                }
+            }
+
+            return values.Count > 0 ? values.First().Value : 0f;
+        }
+
+        private void LoadTelemetryData()
+        {
+            try
+            {
+                telemetryData = Oxide.Core.Interface.Oxide.DataFileSystem.ReadObject<TelemetryData>(TelemetryDataFileName);
+            }
+            catch (Exception ex)
+            {
+                PrintError($"Could not read aggregate telemetry; starting a new in-memory dataset: {ex.Message}");
+                telemetryData = CreateTelemetryData();
+            }
+
+            NormalizeTelemetryData();
+        }
+
+        private TelemetryData CreateTelemetryData()
+        {
+            return new TelemetryData
+            {
+                DataVersion = CurrentTelemetryDataVersion,
+                StartedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+                Npcs = new Dictionary<string, TelemetryAggregate>()
+            };
+        }
+
+        private void NormalizeTelemetryData()
+        {
+            if (telemetryData == null)
+            {
+                telemetryData = CreateTelemetryData();
+            }
+
+            telemetryData.DataVersion = CurrentTelemetryDataVersion;
+            if (string.IsNullOrWhiteSpace(telemetryData.StartedUtc))
+            {
+                telemetryData.StartedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+            }
+
+            if (telemetryData.Npcs == null)
+            {
+                telemetryData.Npcs = new Dictionary<string, TelemetryAggregate>();
+            }
+
+            foreach (string key in telemetryData.Npcs.Keys.ToList())
+            {
+                if (string.IsNullOrWhiteSpace(key) || telemetryData.Npcs[key] == null)
+                {
+                    telemetryData.Npcs.Remove(key);
+                    continue;
+                }
+
+                EnsureTelemetryBuckets(telemetryData.Npcs[key]);
+            }
+        }
+
+        private void EnsureTelemetryBuckets(TelemetryAggregate aggregate)
+        {
+            if (aggregate.SpeedBuckets == null)
+            {
+                aggregate.SpeedBuckets = new Dictionary<string, long>();
+            }
+
+            if (aggregate.HealthBuckets == null)
+            {
+                aggregate.HealthBuckets = new Dictionary<string, long>();
+            }
+
+            if (aggregate.LifetimeBuckets == null)
+            {
+                aggregate.LifetimeBuckets = new Dictionary<string, long>();
+            }
+        }
+
+        private TelemetryAggregate GetTelemetryAggregate(string prefabName)
+        {
+            NormalizeTelemetryData();
+            TelemetryAggregate aggregate;
+            if (!telemetryData.Npcs.TryGetValue(prefabName, out aggregate) || aggregate == null)
+            {
+                aggregate = new TelemetryAggregate();
+                telemetryData.Npcs[prefabName] = aggregate;
+            }
+
+            EnsureTelemetryBuckets(aggregate);
+            return aggregate;
+        }
+
+        private void StartTelemetry(BaseEntity entity, NpcModifiers modifiers)
+        {
+            if (configData == null || !configData.TelemetryEnabled || entity == null || entity.net == null
+                || modifiers == null || activeTelemetry.ContainsKey(entity.net.ID))
+            {
+                return;
+            }
+
+            string prefabName = NormalizePrefabName(entity.ShortPrefabName);
+            TelemetryAggregate aggregate = GetTelemetryAggregate(prefabName);
+            aggregate.Spawns++;
+            aggregate.SumSpeedMultiplier += modifiers.SpeedMultiplier;
+            aggregate.SumSpeedMultiplierSquared += modifiers.SpeedMultiplier * modifiers.SpeedMultiplier;
+            aggregate.SumHealthMultiplier += modifiers.HealthMultiplier;
+            aggregate.SumHealthMultiplierSquared += modifiers.HealthMultiplier * modifiers.HealthMultiplier;
+            IncrementBucket(aggregate.SpeedBuckets, GetMultiplierBucket(modifiers.SpeedMultiplier));
+            IncrementBucket(aggregate.HealthBuckets, GetMultiplierBucket(modifiers.HealthMultiplier));
+
+            activeTelemetry[entity.net.ID] = new TelemetryEncounter
+            {
+                PrefabName = prefabName,
+                StartedAt = Time.realtimeSinceStartup
+            };
+        }
+
+        private void StartTelemetryForTrackedEntities()
+        {
+            foreach (KeyValuePair<NetworkableId, NpcModifiers> pair in npcModifiers.ToList())
+            {
+                BaseEntity entity = BaseNetworkable.serverEntities.Find(pair.Key) as BaseEntity;
+                if (entity != null && !entity.IsDestroyed)
+                {
+                    StartTelemetry(entity, pair.Value);
+                }
+            }
+        }
+
+        private void FinalizeTelemetry(NetworkableId id, string outcome, HitInfo hitInfo)
+        {
+            TelemetryEncounter encounter;
+            if (!activeTelemetry.TryGetValue(id, out encounter))
+            {
+                return;
+            }
+
+            activeTelemetry.Remove(id);
+            TelemetryAggregate aggregate = GetTelemetryAggregate(encounter.PrefabName);
+            float lifetime = Mathf.Max(0f, Time.realtimeSinceStartup - encounter.StartedAt);
+            aggregate.CompletedSamples++;
+            aggregate.TotalDamageReceived += encounter.DamageReceived;
+            aggregate.TotalDamageDealt += encounter.DamageDealt;
+
+            if (outcome == "administrative")
+            {
+                aggregate.AdministrativeRemovals++;
+                return;
+            }
+
+            if (outcome != "death")
+            {
+                aggregate.CensoredSamples++;
+                return;
+            }
+
+            aggregate.Deaths++;
+            aggregate.TotalLifetimeSeconds += lifetime;
+            IncrementBucket(aggregate.LifetimeBuckets, GetLifetimeBucket(lifetime));
+            BaseEntity attacker = hitInfo == null ? null : hitInfo.Initiator as BaseEntity;
+            BasePlayer player = attacker as BasePlayer;
+            if (player != null && !player.IsNpc)
+            {
+                aggregate.PlayerKills++;
+            }
+            else if (attacker != null && attacker.net != null && activeTelemetry.ContainsKey(attacker.net.ID))
+            {
+                aggregate.NpcKills++;
+            }
+            else
+            {
+                aggregate.EnvironmentalDeaths++;
+            }
+        }
+
+        private void IncrementBucket(Dictionary<string, long> buckets, string key)
+        {
+            long count;
+            buckets.TryGetValue(key, out count);
+            buckets[key] = count + 1;
+        }
+
+        private string GetMultiplierBucket(float multiplier)
+        {
+            const float bucketSize = 0.1f;
+            int index = Mathf.FloorToInt(multiplier / bucketSize);
+            float lower = index * bucketSize;
+            float upper = lower + bucketSize;
+            return $"{lower.ToString("0.0", CultureInfo.InvariantCulture)}-{upper.ToString("0.0", CultureInfo.InvariantCulture)}";
+        }
+
+        private string GetLifetimeBucket(float seconds)
+        {
+            if (seconds < 15f) return "<15s";
+            if (seconds < 30f) return "15-30s";
+            if (seconds < 60f) return "30-60s";
+            if (seconds < 120f) return "60-120s";
+            if (seconds < 300f) return "120-300s";
+            if (seconds < 600f) return "300-600s";
+            return "600s+";
+        }
+
+        private void SaveTelemetryData()
+        {
+            if (telemetryData == null)
+            {
+                return;
+            }
+
+            try
+            {
+                telemetryData.LastSavedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+                Oxide.Core.Interface.Oxide.DataFileSystem.WriteObject(TelemetryDataFileName, telemetryData);
+            }
+            catch (Exception ex)
+            {
+                PrintError($"Could not save aggregate telemetry: {ex.Message}");
+            }
+        }
+
+        private void SynchronizeTelemetryAfterConfigReload(bool wasEnabled)
+        {
+            if (!wasEnabled && configData.TelemetryEnabled)
+            {
+                StartTelemetryForTrackedEntities();
+                return;
+            }
+
+            if (wasEnabled && !configData.TelemetryEnabled)
+            {
+                foreach (NetworkableId id in activeTelemetry.Keys.ToList())
+                {
+                    FinalizeTelemetry(id, "censored", null);
+                }
+                SaveTelemetryData();
+            }
+        }
+
+        private bool IsSupportedTarget(string shortName)
+        {
+            if (string.IsNullOrEmpty(shortName)
+                || ExcludedNameFragments.Any(fragment => shortName.IndexOf(fragment, StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                return false;
+            }
+
+            if (SupportedAnimals.Contains(shortName))
+            {
+                return true;
+            }
+
+            return shortName.StartsWith("scientistnpc_", StringComparison.OrdinalIgnoreCase)
+                || shortName.Equals("scientist2", StringComparison.OrdinalIgnoreCase)
+                || shortName.StartsWith("scientist2.", StringComparison.OrdinalIgnoreCase)
+                || shortName.Equals("npc_tunneldweller", StringComparison.OrdinalIgnoreCase)
+                || shortName.Equals("npc_tunneldwellerspawned", StringComparison.OrdinalIgnoreCase)
+                || shortName.Equals("npc_underwaterdweller", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private bool TryResolveSettings(string shortName, out NpcSettings settings, out string configKey)
+        {
+            settings = null;
+            configKey = null;
+
+            if (configData.NpcMultipliers == null)
+            {
+                return false;
+            }
+
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string candidate in GetConfigKeys(shortName))
+            {
+                if (!visited.Add(candidate))
+                {
+                    continue;
+                }
+
+                NpcSettings candidateSettings;
+                if (configData.NpcMultipliers.TryGetValue(candidate, out candidateSettings) && candidateSettings != null)
+                {
+                    settings = candidateSettings;
+                    configKey = candidate;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private IEnumerable<string> GetConfigKeys(string shortName)
+        {
+            yield return shortName;
+
+            if (shortName.Equals("wolf2", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return "wolf";
+            }
+            else if (shortName.Equals("simpleshark", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return "shark";
+            }
+            else if (shortName.Equals("npc_tunneldweller", StringComparison.OrdinalIgnoreCase)
+                     || shortName.Equals("npc_tunneldwellerspawned", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return "scientistnpc_tunnel";
+            }
+            else if (shortName.Equals("npc_underwaterdweller", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return "scientistnpc_underwater";
+            }
+            else if (shortName.Equals("scientist2.heavy", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return "scientistnpc_heavy";
+            }
+            else if (shortName.StartsWith("scientist2", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return "scientist2";
+            }
+            else if (shortName.StartsWith("scientistnpc_cargo", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return "scientistnpc_cargo";
+            }
+            else if (shortName.StartsWith("scientistnpc_patrol", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return "scientistnpc_patrol";
+            }
+            else if (shortName.Equals("scientistnpc_bradley_heavy", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return "scientistnpc_heavy";
+            }
+            else if (shortName.StartsWith("scientistnpc_bradley", StringComparison.OrdinalIgnoreCase)
+                     || shortName.StartsWith("scientistnpc_full", StringComparison.OrdinalIgnoreCase)
+                     || shortName.Equals("scientistnpc_oilrig", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return "scientistnpc_military_base";
+            }
+
+            if (shortName.StartsWith("scientistnpc_", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return "scientistnpc";
+            }
+
+            yield return "default";
+        }
+
+        private string NormalizePrefabName(string prefabName)
+        {
+            return string.IsNullOrEmpty(prefabName) ? string.Empty : prefabName.ToLowerInvariant();
+        }
+
+        private bool LoadConfigData(bool saveIfChanged)
+        {
+            bool changed = false;
+
+            try
+            {
+                configData = Config.ReadObject<ConfigData>();
+            }
+            catch (Exception ex)
+            {
+                PrintError($"Could not read RandomAI config; using safe defaults: {ex.Message}");
+                configData = CreateDefaultConfig();
+                changed = true;
+            }
+
+            if (configData == null)
+            {
+                configData = CreateDefaultConfig();
+                changed = true;
+            }
+
+            if (configData.NpcMultipliers == null)
+            {
+                configData.NpcMultipliers = new Dictionary<string, NpcSettings>();
+                changed = true;
+            }
+
+            ConfigData defaults = CreateDefaultConfig();
+            foreach (KeyValuePair<string, NpcSettings> pair in defaults.NpcMultipliers)
+            {
+                if (!configData.NpcMultipliers.ContainsKey(pair.Key))
+                {
+                    configData.NpcMultipliers[pair.Key] = CloneSettings(pair.Value);
+                    changed = true;
+                }
+            }
+
+            foreach (KeyValuePair<string, NpcSettings> pair in configData.NpcMultipliers.ToList())
+            {
+                if (!string.IsNullOrWhiteSpace(pair.Key) && IsValidSettings(pair.Value))
+                {
+                    continue;
+                }
+
+                NpcSettings defaultSettings;
+                if (!string.IsNullOrWhiteSpace(pair.Key) && defaults.NpcMultipliers.TryGetValue(pair.Key, out defaultSettings))
+                {
+                    configData.NpcMultipliers[pair.Key] = CloneSettings(defaultSettings);
+                    PrintWarning($"Invalid settings for {pair.Key}; only that entry was reset to defaults.");
+                }
+                else
+                {
+                    configData.NpcMultipliers.Remove(pair.Key);
+                    PrintWarning($"Removed invalid custom NPC settings entry '{pair.Key}'.");
+                }
+
+                changed = true;
+            }
+
+            string normalizedLogLevel = NormalizeLogLevel(configData.LogLevel);
+            if (!string.Equals(configData.LogLevel, normalizedLogLevel, StringComparison.Ordinal))
+            {
+                configData.LogLevel = normalizedLogLevel;
+                changed = true;
+            }
+
+            if (configData.ConfigVersion != CurrentConfigVersion)
+            {
+                configData.ConfigVersion = CurrentConfigVersion;
+                changed = true;
+            }
+
+            if (saveIfChanged && changed)
+            {
+                Config.WriteObject(configData, true);
+            }
+
+            return true;
+        }
+
+        private ConfigData CreateDefaultConfig()
+        {
+            return new ConfigData
+            {
+                ConfigVersion = CurrentConfigVersion,
+                DebugMode = false,
+                LogLevel = "Warning",
+                TelemetryEnabled = false,
+                NpcMultipliers = new Dictionary<string, NpcSettings>
+                {
+                    ["default"] = Settings(0.8f, 1.2f, 0.8f, 1.2f),
+                    ["scientistnpc"] = Settings(0.85f, 1.15f, 0.85f, 1.15f),
+                    ["scientist2"] = Settings(0.85f, 1.15f, 0.85f, 1.15f),
+                    ["scientistnpc_peacekeeper"] = Settings(0.7f, 1.3f, 0.8f, 1.1f),
+                    ["scientistnpc_heavy"] = Settings(0.6f, 1.2f, 0.9f, 1.4f),
+                    ["scientistnpc_cargo"] = Settings(0.7f, 1.4f, 0.8f, 1.2f),
+                    ["scientistnpc_tunnel"] = Settings(0.7f, 1.3f, 0.8f, 1.2f),
+                    ["scientistnpc_underwater"] = Settings(0.6f, 1.2f, 0.9f, 1.3f),
+                    ["scientistnpc_excavator"] = Settings(0.7f, 1.3f, 0.8f, 1.2f),
+                    ["scientistnpc_patrol"] = Settings(0.8f, 1.5f, 0.8f, 1.2f),
+                    ["scientistnpc_military_base"] = Settings(0.7f, 1.4f, 0.9f, 1.3f),
+                    ["boar"] = Settings(0.6f, 1.4f, 0.7f, 1.3f),
+                    ["bear"] = Settings(0.4f, 1.2f, 0.9f, 1.4f),
+                    ["polarbear"] = Settings(0.4f, 1.2f, 0.9f, 1.5f),
+                    ["wolf"] = Settings(0.8f, 2.2f, 0.8f, 1.3f),
+                    ["stag"] = Settings(0.7f, 1.6f, 0.7f, 1.2f),
+                    ["shark"] = Settings(0.6f, 2.0f, 0.9f, 1.4f),
+                    ["crocodile"] = Settings(0.5f, 1.8f, 0.9f, 1.5f),
+                    ["panther"] = Settings(0.7f, 2.5f, 0.8f, 1.3f),
+                    ["tiger"] = Settings(0.7f, 2.6f, 0.8f, 1.4f)
+                }
+            };
+        }
+
+        private NpcSettings Settings(float minSpeed, float maxSpeed, float minHealth, float maxHealth)
+        {
+            return new NpcSettings
+            {
+                MinSpeedMultiplier = minSpeed,
+                MaxSpeedMultiplier = maxSpeed,
+                MinHealthMultiplier = minHealth,
+                MaxHealthMultiplier = maxHealth
+            };
+        }
+
+        private NpcSettings CloneSettings(NpcSettings settings)
+        {
+            return Settings(
+                settings.MinSpeedMultiplier,
+                settings.MaxSpeedMultiplier,
+                settings.MinHealthMultiplier,
+                settings.MaxHealthMultiplier);
+        }
+
+        private bool IsValidSettings(NpcSettings settings)
+        {
+            return settings != null
+                && IsFinitePositive(settings.MinSpeedMultiplier)
+                && IsFinitePositive(settings.MaxSpeedMultiplier)
+                && IsFinitePositive(settings.MinHealthMultiplier)
+                && IsFinitePositive(settings.MaxHealthMultiplier)
+                && settings.MaxSpeedMultiplier >= settings.MinSpeedMultiplier
+                && settings.MaxHealthMultiplier >= settings.MinHealthMultiplier
+                && settings.MaxSpeedMultiplier <= MaxAllowedSpeedMultiplier
+                && settings.MaxHealthMultiplier <= MaxAllowedHealthMultiplier;
+        }
+
+        private bool IsFinitePositive(float value)
+        {
+            return value > 0f && !float.IsNaN(value) && !float.IsInfinity(value);
+        }
+
+        private string NormalizeLogLevel(string level)
+        {
+            if (string.Equals(level, "Verbose", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Verbose";
+            }
+
+            if (string.Equals(level, "Error", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Error";
+            }
+
+            return "Warning";
+        }
+
+        private string Msg(string key, string userId, params object[] args)
+        {
+            string message = lang.GetMessage(key, this, userId);
+            return args.Length > 0 ? string.Format(message, args) : message;
+        }
+
+        private void Reply(BasePlayer player, string key, params object[] args)
+        {
+            string message = Msg(key, player == null ? null : player.UserIDString, args);
+            if (player == null)
+            {
+                Puts(message);
+            }
+            else
+            {
+                SendReply(player, message);
+            }
+        }
+
+        private bool HasCommandPermission(BasePlayer player)
+        {
+            return player == null || permission.UserHasPermission(player.UserIDString, AdminPermission);
+        }
+
+        private string[] GetConsoleArgs(ConsoleSystem.Arg arg)
+        {
+            if (arg == null || arg.Args == null)
+            {
+                return new string[0];
+            }
+
+            return arg.Args.Select(value => value.ToString()).ToArray();
+        }
+
+        [ChatCommand("npc.respawn"), Permission(AdminPermission)]
+        private void RespawnChatCommand(BasePlayer player, string command, string[] args)
+        {
+            ExecuteRespawnCommand(player);
+        }
+
+        [ConsoleCommand("npc.respawn")]
+        private void RespawnConsoleCommand(ConsoleSystem.Arg arg)
+        {
+            ExecuteRespawnCommand(arg == null ? null : arg.Player());
+        }
+
+        private void ExecuteRespawnCommand(BasePlayer player)
+        {
+            if (!HasCommandPermission(player))
             {
                 Reply(player, "NoPermission");
                 return;
@@ -307,46 +1088,45 @@ namespace Oxide.Plugins
             int respawnCount = 0;
             try
             {
-                foreach (var entity in BaseNetworkable.serverEntities.OfType<BaseNpc>().ToList())
+                foreach (BaseEntity entity in BaseNetworkable.serverEntities.OfType<BaseEntity>().ToList())
                 {
-                    if (entity == null || entity.IsDestroyed) continue;
-
-                    string prefabName = entity.ShortPrefabName.ToLower();
-
-                    // Skip excluded NPCs
-                    if (IsExcluded(prefabName))
+                    if (entity == null || entity.IsDestroyed || !IsSupportedTarget(NormalizePrefabName(entity.ShortPrefabName)))
                     {
-                        Log($"NPC {entity.ShortPrefabName} (ID: {entity.net.ID}) is excluded; not respawned.", "Verbose");
                         continue;
                     }
 
-                    // Check if NPC is in NpcMultipliers (or would use default settings)
-                    string npcType = configData.NpcMultipliers.ContainsKey(prefabName) ? prefabName : "default";
-                    if (!configData.NpcMultipliers.ContainsKey(npcType))
+                    if (entity.net != null)
                     {
-                        Log($"NPC {entity.ShortPrefabName} (ID: {entity.net.ID}) not in config and no default settings; not respawned.", "Warning");
-                        continue;
+                        administrativeRemovals.Add(entity.net.ID);
                     }
-
-                    // Kill the NPC to trigger respawn
                     entity.Kill();
                     respawnCount++;
-                    Log($"Killed NPC {entity.ShortPrefabName} (ID: {entity.net.ID}) for respawn.", "Verbose");
                 }
 
-                Reply(player, "RespawnSuccess", respawnCount);
+                Reply(player, "RespawnSuccessV2", respawnCount);
             }
             catch (Exception ex)
             {
                 Reply(player, "RespawnFailed", ex.Message);
-                Log($"RespawnCommand error: {ex}", "Error");
+                Log($"Respawn command error: {ex}", "Error");
             }
         }
 
-        [ChatCommand("npc.reloadconfig"), ConsoleCommand("npc.reloadconfig"), Permission("randomai.npc.admin")]
-        private void ReloadConfigCommand(BasePlayer player, string command, string[] args)
+        [ChatCommand("npc.reloadconfig"), Permission(AdminPermission)]
+        private void ReloadConfigChatCommand(BasePlayer player, string command, string[] args)
         {
-            if (!permission.UserHasPermission(player?.UserIDString ?? "server_console", "randomai.npc.admin"))
+            ExecuteReloadConfigCommand(player, args);
+        }
+
+        [ConsoleCommand("npc.reloadconfig")]
+        private void ReloadConfigConsoleCommand(ConsoleSystem.Arg arg)
+        {
+            ExecuteReloadConfigCommand(arg == null ? null : arg.Player(), GetConsoleArgs(arg));
+        }
+
+        private void ExecuteReloadConfigCommand(BasePlayer player, string[] args)
+        {
+            if (!HasCommandPermission(player))
             {
                 Reply(player, "NoPermission");
                 return;
@@ -354,46 +1134,180 @@ namespace Oxide.Plugins
 
             try
             {
-                configData = Config.ReadObject<ConfigData>();
-                if (configData == null || !ValidateConfig())
-                {
-                    LoadDefaultConfig();
-                }
-                else
-                {
-                    Config.WriteObject(configData, true);
-                }
+                bool telemetryWasEnabled = configData != null && configData.TelemetryEnabled;
+                LoadConfigData(true);
+                SynchronizeTelemetryAfterConfigReload(telemetryWasEnabled);
 
-                string message = Msg("ConfigReloaded", player?.UserIDString);
-                if (args.Length > 0 && args[0].ToLower() == "details")
+                string message = Msg("ConfigReloaded", player == null ? null : player.UserIDString);
+                message += "\n" + Msg(
+                    "TelemetryConfigStateV1",
+                    player == null ? null : player.UserIDString,
+                    configData.TelemetryEnabled ? "enabled" : "disabled");
+                if (args.Length > 0 && string.Equals(args[0], "details", StringComparison.OrdinalIgnoreCase))
                 {
-                    message += Msg("ConfigReloadedDetailsHeader", player?.UserIDString);
-                    foreach (var pair in configData.NpcMultipliers)
+                    message += Msg("ConfigReloadedDetailsHeader", player == null ? null : player.UserIDString);
+                    foreach (KeyValuePair<string, NpcSettings> pair in configData.NpcMultipliers.OrderBy(pair => pair.Key))
                     {
-                        message += Msg("ConfigReloadedDetailsLine", player?.UserIDString,
-                            pair.Key, pair.Value.MinSpeedMultiplier, pair.Value.MaxSpeedMultiplier,
-                            pair.Value.MinHealthMultiplier, pair.Value.MaxHealthMultiplier);
+                        message += Msg(
+                            "ConfigReloadedDetailsLine",
+                            player == null ? null : player.UserIDString,
+                            pair.Key,
+                            pair.Value.MinSpeedMultiplier,
+                            pair.Value.MaxSpeedMultiplier,
+                            pair.Value.MinHealthMultiplier,
+                            pair.Value.MaxHealthMultiplier);
                     }
                 }
 
-                if (player != null)
-                {
-                    SendReply(player, message);
-                }
-                else
+                if (player == null)
                 {
                     Puts(message);
                 }
-                Log("ReloadConfigCommand executed successfully.", "Verbose");
+                else
+                {
+                    SendReply(player, message);
+                }
             }
             catch (Exception ex)
             {
                 Reply(player, "ReloadConfigFailed", ex.Message);
-                Log($"ReloadConfigCommand error: {ex}", "Error");
+                Log($"Reload config command error: {ex}", "Error");
             }
         }
 
-        [ChatCommand("npc.inspect"), Permission("randomai.npc.admin")]
+        [ChatCommand("npc.telemetry"), Permission(AdminPermission)]
+        private void TelemetryChatCommand(BasePlayer player, string command, string[] args)
+        {
+            ExecuteTelemetryCommand(player, args);
+        }
+
+        [ConsoleCommand("npc.telemetry")]
+        private void TelemetryConsoleCommand(ConsoleSystem.Arg arg)
+        {
+            ExecuteTelemetryCommand(arg == null ? null : arg.Player(), GetConsoleArgs(arg));
+        }
+
+        private void ExecuteTelemetryCommand(BasePlayer player, string[] args)
+        {
+            if (!HasCommandPermission(player))
+            {
+                Reply(player, "NoPermission");
+                return;
+            }
+
+            string action = args.Length == 0 ? "status" : args[0].ToLowerInvariant();
+            if (action == "status")
+            {
+                long spawns = telemetryData.Npcs.Values.Sum(value => value == null ? 0L : value.Spawns);
+                long completed = telemetryData.Npcs.Values.Sum(value => value == null ? 0L : value.CompletedSamples);
+                Reply(
+                    player,
+                    "TelemetryStatusV1",
+                    configData.TelemetryEnabled ? "enabled" : "disabled",
+                    activeTelemetry.Count,
+                    telemetryData.Npcs.Count,
+                    spawns,
+                    completed);
+                return;
+            }
+
+            if (action == "save")
+            {
+                SaveTelemetryData();
+                Reply(player, "TelemetrySavedV1");
+                return;
+            }
+
+            if (action == "reset")
+            {
+                if (args.Length < 2 || !string.Equals(args[1], "confirm", StringComparison.OrdinalIgnoreCase))
+                {
+                    Reply(player, "TelemetryResetPromptV1");
+                    return;
+                }
+
+                telemetryData = CreateTelemetryData();
+                activeTelemetry.Clear();
+                if (configData.TelemetryEnabled)
+                {
+                    StartTelemetryForTrackedEntities();
+                }
+                SaveTelemetryData();
+                Reply(player, "TelemetryResetV1");
+                return;
+            }
+
+            if (action != "summary")
+            {
+                Reply(player, "TelemetryUsageV1");
+                return;
+            }
+
+            IEnumerable<KeyValuePair<string, TelemetryAggregate>> rows = telemetryData.Npcs
+                .Where(pair => pair.Value != null);
+            string requestedPrefab = args.Length > 1 ? NormalizePrefabName(args[1]) : null;
+            if (!string.IsNullOrEmpty(requestedPrefab))
+            {
+                rows = rows.Where(pair => string.Equals(pair.Key, requestedPrefab, StringComparison.OrdinalIgnoreCase));
+            }
+
+            List<KeyValuePair<string, TelemetryAggregate>> selectedRows = rows
+                .OrderByDescending(pair => pair.Value.CompletedSamples)
+                .ThenByDescending(pair => pair.Value.Spawns)
+                .Take(string.IsNullOrEmpty(requestedPrefab) ? 10 : 1)
+                .ToList();
+
+            if (selectedRows.Count == 0)
+            {
+                Reply(player, "TelemetryNoDataV1", requestedPrefab ?? "any prefab");
+                return;
+            }
+
+            string userId = player == null ? null : player.UserIDString;
+            string summary = Msg("TelemetrySummaryHeaderV1", userId, telemetryData.Npcs.Count);
+            foreach (KeyValuePair<string, TelemetryAggregate> pair in selectedRows)
+            {
+                TelemetryAggregate aggregate = pair.Value;
+                double meanLifetime = aggregate.Deaths > 0
+                    ? aggregate.TotalLifetimeSeconds / aggregate.Deaths
+                    : 0d;
+                double meanSpeed = aggregate.Spawns > 0 ? aggregate.SumSpeedMultiplier / aggregate.Spawns : 0d;
+                double meanHealth = aggregate.Spawns > 0 ? aggregate.SumHealthMultiplier / aggregate.Spawns : 0d;
+                summary += "\n" + Msg(
+                    "TelemetrySummaryLineV1",
+                    userId,
+                    pair.Key,
+                    aggregate.Spawns,
+                    aggregate.CompletedSamples,
+                    aggregate.Deaths,
+                    aggregate.PlayerKills,
+                    aggregate.NpcKills,
+                    aggregate.EnvironmentalDeaths,
+                    aggregate.AdministrativeRemovals,
+                    aggregate.CensoredSamples,
+                    meanLifetime,
+                    meanSpeed,
+                    meanHealth,
+                    aggregate.TotalDamageReceived,
+                    aggregate.TotalDamageDealt);
+            }
+
+            ReplyText(player, summary);
+        }
+
+        private void ReplyText(BasePlayer player, string message)
+        {
+            if (player == null)
+            {
+                Puts(message);
+            }
+            else
+            {
+                SendReply(player, message);
+            }
+        }
+
+        [ChatCommand("npc.inspect"), Permission(AdminPermission)]
         private void InspectNpcCommand(BasePlayer player, string command, string[] args)
         {
             if (player == null)
@@ -402,7 +1316,7 @@ namespace Oxide.Plugins
                 return;
             }
 
-            if (!permission.UserHasPermission(player.UserIDString, "randomai.npc.admin"))
+            if (!HasCommandPermission(player))
             {
                 Reply(player, "NoPermission");
                 return;
@@ -410,30 +1324,78 @@ namespace Oxide.Plugins
 
             try
             {
-                if (Physics.Raycast(player.eyes.HeadRay(), out var hit, 10f))
+                RaycastHit hit;
+                if (Physics.Raycast(player.eyes.HeadRay(), out hit, 10f))
                 {
-                    var entity = hit.GetEntity() as BaseNpc;
-                    if (entity != null && npcModifiers.TryGetValue(entity.net.ID, out var modifiers))
+                    BaseEntity entity = hit.GetEntity() as BaseEntity;
+                    NpcModifiers modifiers;
+                    if (entity != null && entity.net != null && npcModifiers.TryGetValue(entity.net.ID, out modifiers))
                     {
-                        Reply(player, "NpcInspectInfo", entity.ShortPrefabName, entity.net.ID,
-                            modifiers.SpeedMultiplier, modifiers.OriginalSpeed,
-                            modifiers.HealthMultiplier, modifiers.OriginalMaxHealth);
-                        Log($"InspectNpcCommand: Inspected NPC {entity.ShortPrefabName} (ID: {entity.net.ID})", "Verbose");
+                        Reply(
+                            player,
+                            "NpcInspectInfoV2",
+                            entity.ShortPrefabName,
+                            entity.net.ID,
+                            modifiers.SpeedMultiplier,
+                            modifiers.SpeedAdapter,
+                            modifiers.OriginalPrimarySpeed,
+                            modifiers.HealthMultiplier,
+                            modifiers.OriginalMaxHealth);
                         return;
                     }
+
                     Reply(player, "NpcNotFound");
                 }
                 else
                 {
                     Reply(player, "NoNpcInRange");
                 }
-                Log("InspectNpcCommand: No NPC hit by raycast.", "Verbose");
             }
             catch (Exception ex)
             {
                 Reply(player, "InspectFailed", ex.Message);
-                Log($"InspectNpcCommand error: {ex}", "Error");
+                Log($"Inspect command error: {ex}", "Error");
             }
+        }
+
+        private void Log(string message, string level)
+        {
+            string normalizedLevel = NormalizeLogLevel(level);
+            int configuredRank = LogRank(configData == null ? "Warning" : configData.LogLevel);
+            int messageRank = LogRank(normalizedLevel);
+
+            if (messageRank < configuredRank || (normalizedLevel == "Verbose" && (configData == null || !configData.DebugMode)))
+            {
+                return;
+            }
+
+            if (normalizedLevel == "Error")
+            {
+                PrintError(message);
+            }
+            else if (normalizedLevel == "Warning")
+            {
+                PrintWarning(message);
+            }
+            else
+            {
+                Puts($"[Verbose] {message}");
+            }
+        }
+
+        private int LogRank(string level)
+        {
+            if (string.Equals(level, "Error", StringComparison.OrdinalIgnoreCase))
+            {
+                return 2;
+            }
+
+            if (string.Equals(level, "Warning", StringComparison.OrdinalIgnoreCase))
+            {
+                return 1;
+            }
+
+            return 0;
         }
     }
 }
